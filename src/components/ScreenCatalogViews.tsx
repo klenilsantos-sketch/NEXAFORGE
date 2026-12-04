@@ -38,6 +38,7 @@ import {
   RefinementSummaryReport,
   RestrictionProfileConfig,
   ScreenRoute,
+  SelectionApprovalMetadata,
 } from './PhonePreviewTypes';
 import {
   CropPresetWeb,
@@ -656,6 +657,12 @@ export const SelectionView: React.FC<SelectionViewProps> = ({
   const [selectedId, setSelectedId] = useState<string | null>(regions[0]?.regionId ?? null);
   const [focusHint, setFocusHint] = useState('');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [ia1StatusBanner, setIa1StatusBanner] = useState<{
+    isNeural: boolean;
+    engineUsed: string;
+    missingFiles?: string[];
+  } | null>(null);
+  const [showApprovalConfirm, setShowApprovalConfirm] = useState(false);
   const [tool, setTool] = useState<'Editar (+)' | 'Borracha' | 'Bloquear'>('Editar (+)');
   const [brushSize, setBrushSize] = useState(28);
   const [showOverlays, setShowOverlays] = useState(true);
@@ -787,6 +794,11 @@ export const SelectionView: React.FC<SelectionViewProps> = ({
       onRegionsChange(res.regions);
       setSelectedId(res.regions[0]?.regionId ?? null);
       setCpuMaskPreviewUrl(res.overlayDataUrl);
+      setIa1StatusBanner({
+        isNeural: res.isNeuralModelActive,
+        engineUsed: res.engineUsed,
+        missingFiles: res.missingFiles,
+      });
       onActionNotice(res.summary);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erro ao executar IA 1 local.';
@@ -842,6 +854,9 @@ export const SelectionView: React.FC<SelectionViewProps> = ({
   };
 
   const activeRegion = regions.find((r) => r.regionId === selectedId) || regions[0] || null;
+  const editableTargetRegions = regions.filter((r) => r.isTarget && !r.isLocked);
+  const lockedRegions = regions.filter((r) => r.isLocked);
+  const hasEditableSelection = Boolean(paintedMaskDataUrl) || editableTargetRegions.length > 0;
 
   return (
     <div className="space-y-3">
@@ -947,6 +962,27 @@ export const SelectionView: React.FC<SelectionViewProps> = ({
         {isAnalyzing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Wand2 className="h-4 w-4" />}
         {isAnalyzing ? 'IA 1 analisando na CPU...' : 'Executar IA 1 Local (Detectar regiões e máscaras)'}
       </button>
+
+      {ia1StatusBanner && (
+        <div
+          className={`rounded-xl border px-3 py-2 text-[11px] ${
+            ia1StatusBanner.isNeural
+              ? 'border-emerald-300 bg-emerald-50 text-emerald-950 dark:border-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-200'
+              : 'border-amber-300 bg-amber-50 text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200'
+          }`}
+        >
+          <p className="font-semibold">
+            {ia1StatusBanner.isNeural
+              ? `Segmentação neural ativa: ${ia1StatusBanner.engineUsed}`
+              : 'Modo heurístico CPU (peso neural U2-Net não instalado)'}
+          </p>
+          {!ia1StatusBanner.isNeural && ia1StatusBanner.missingFiles && (
+            <p className="mt-0.5 text-[10px] opacity-90">
+              Para segmentação neural real na IA 1, adicione: {ia1StatusBanner.missingFiles.join(', ')}
+            </p>
+          )}
+        </div>
+      )}
 
       {regions.length > 0 && (
         <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
@@ -1101,24 +1137,60 @@ export const SelectionView: React.FC<SelectionViewProps> = ({
 
       <button
         type="button"
-        disabled={regions.length === 0 && !paintedMaskDataUrl}
+        disabled={!hasEditableSelection}
         onClick={() => onNavigate('refinement')}
         className="w-full rounded-xl bg-slate-200/90 px-4 py-2.5 text-xs font-semibold text-slate-800 disabled:opacity-45 dark:bg-slate-800 dark:text-slate-100"
       >
         2. Refinar máscaras com IA 2 (sem gerar imagem)
       </button>
 
-      <button
-        type="button"
-        disabled={!importedImage}
-        onClick={() => {
-          onApproveSelection();
-          onNavigate('generation');
-        }}
-        className="w-full rounded-xl bg-[#1A365D] px-4 py-2.5 text-xs font-semibold text-white disabled:opacity-45"
-      >
-        Aprovar seleção e ir para Geração com Prompt
-      </button>
+      {!showApprovalConfirm ? (
+        <button
+          type="button"
+          disabled={!importedImage || !hasEditableSelection}
+          onClick={() => setShowApprovalConfirm(true)}
+          className="w-full rounded-xl bg-[#1A365D] px-4 py-2.5 text-xs font-semibold text-white disabled:opacity-45"
+        >
+          {hasEditableSelection
+            ? 'Revisar e aprovar seleção para Geração'
+            : 'Pinte ou selecione ao menos 1 região editável'}
+        </button>
+      ) : (
+        <div className="space-y-2 rounded-xl border border-[#1A365D]/40 bg-slate-50 p-3 text-xs dark:border-sky-600/50 dark:bg-slate-900">
+          <p className="font-semibold text-slate-900 dark:text-slate-100">
+            Confirmação de Aprovação Manual Segura
+          </p>
+          <p className="text-[11px] text-slate-600 dark:text-slate-300">
+            Alvos editáveis:{' '}
+            {paintedMaskDataUrl
+              ? `Pincel manual${editableTargetRegions.length > 0 ? ` + ${editableTargetRegions.map((r) => r.label).join(', ')}` : ''}`
+              : editableTargetRegions.map((r) => r.label).join(', ')}
+          </p>
+          <p className="text-[11px] text-slate-600 dark:text-slate-300">
+            Regiões travadas (preservadas): {lockedRegions.map((r) => r.label).join(', ') || 'nenhuma'}
+          </p>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setShowApprovalConfirm(false)}
+              className="rounded-lg border border-slate-300 py-2 text-xs font-medium text-slate-700 dark:border-slate-700 dark:text-slate-200"
+            >
+              Revisar
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowApprovalConfirm(false);
+                onApproveSelection();
+                onNavigate('generation');
+              }}
+              className="rounded-lg bg-[#1A365D] py-2 text-xs font-semibold text-white"
+            >
+              Confirmar e selar
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -1129,6 +1201,7 @@ interface RefinementViewProps extends CommonViewProps {
   paintedMaskDataUrl: string | null;
   refinementReport: RefinementSummaryReport | null;
   onRefinementComplete: (report: RefinementSummaryReport) => void;
+  onRejectRefinement?: () => void;
   onApproveAndContinue: () => void;
 }
 
@@ -1138,16 +1211,21 @@ export const RefinementView: React.FC<RefinementViewProps> = ({
   paintedMaskDataUrl,
   refinementReport,
   onRefinementComplete,
+  onRejectRefinement,
   onApproveAndContinue,
   onNavigate,
   onActionNotice,
 }) => {
-  const [featherPx, setFeatherPx] = useState(5);
+  const [featherPx, setFeatherPx] = useState(refinementReport?.featherPx ?? 5);
+  const [closeHoles, setCloseHoles] = useState(refinementReport?.closeHoles ?? true);
+  const [viewMode, setViewMode] = useState<'Depois' | 'Antes' | 'Lado a lado'>('Depois');
   const [notes, setNotes] = useState('');
   const [isRefining, setIsRefining] = useState(false);
+  const [showApprovalConfirm, setShowApprovalConfirm] = useState(false);
 
-  const targetLabels = regions.filter((r) => r.isTarget).map((r) => r.label);
+  const targetLabels = regions.filter((r) => r.isTarget && !r.isLocked).map((r) => r.label);
   const lockedLabels = regions.filter((r) => r.isLocked).map((r) => r.label);
+  const hasEditableSelection = Boolean(paintedMaskDataUrl) || targetLabels.length > 0;
 
   const runIa2Local = async () => {
     if (!importedImage) {
@@ -1162,7 +1240,8 @@ export const RefinementView: React.FC<RefinementViewProps> = ({
         regions,
         featherPx,
         notes,
-        paintedMaskDataUrl
+        paintedMaskDataUrl,
+        { closeHoles }
       );
       onRefinementComplete(report);
       onActionNotice(`IA 2 Local (${report.modelUsed}) refinou as máscaras sem chamar gerador.`);
@@ -1189,16 +1268,52 @@ export const RefinementView: React.FC<RefinementViewProps> = ({
         detail="IA 2 revisa apenas máscaras (não gera)"
       />
 
+      <div className="grid grid-cols-3 gap-1.5">
+        {(['Antes', 'Depois', 'Lado a lado'] as const).map((vm) => (
+          <button
+            key={vm}
+            type="button"
+            onClick={() => setViewMode(vm)}
+            className={`rounded-lg border py-1 text-[11px] font-medium ${
+              viewMode === vm
+                ? 'border-[#1A365D] bg-[#1A365D] text-white'
+                : 'border-slate-300 text-slate-700 dark:border-slate-700 dark:text-slate-300'
+            }`}
+          >
+            {vm}
+          </button>
+        ))}
+      </div>
+
       {importedImage && (
         <div className="overflow-hidden rounded-xl border border-slate-300 bg-slate-900 dark:border-slate-700">
-          <img
-            src={refinementReport?.refinedOverlayDataUrl || importedImage.dataUrl}
-            alt="Prévia IA 2"
-            className="max-h-[190px] w-full object-contain"
-          />
+          {viewMode === 'Lado a lado' ? (
+            <div className="grid grid-cols-2 gap-1 p-1">
+              <img
+                src={importedImage.dataUrl}
+                alt="Antes IA 2"
+                className="max-h-[180px] w-full object-contain"
+              />
+              <img
+                src={refinementReport?.refinedOverlayDataUrl || importedImage.dataUrl}
+                alt="Depois IA 2"
+                className="max-h-[180px] w-full object-contain"
+              />
+            </div>
+          ) : (
+            <img
+              src={
+                viewMode === 'Antes'
+                  ? importedImage.dataUrl
+                  : refinementReport?.refinedOverlayDataUrl || importedImage.dataUrl
+              }
+              alt="Prévia IA 2"
+              className="max-h-[190px] w-full object-contain"
+            />
+          )}
           {refinementReport?.refinedOverlayDataUrl && (
             <p className="bg-slate-950/90 px-2.5 py-1 text-[10px] text-sky-200">
-              Visualização refinada: azul claro = áreas editáveis • escuro = áreas travadas protegidas
+              Ciano = área editável • Vermelho = áreas travadas protegidas • Escuro = preservado
             </p>
           )}
         </div>
@@ -1209,7 +1324,7 @@ export const RefinementView: React.FC<RefinementViewProps> = ({
           Configuração de contorno (IA 2 Local)
         </p>
         <p className="mt-1 text-slate-600 dark:text-slate-300">
-          Alvos para editar: {targetLabels.join(', ') || 'imagem completa'} • Travadas:{' '}
+          Alvos para editar: {paintedMaskDataUrl ? 'Pintura manual' : targetLabels.join(', ') || 'nenhum'} • Travadas:{' '}
           {lockedLabels.join(', ') || 'nenhuma'}
         </p>
         <div className="mt-2">
@@ -1226,6 +1341,15 @@ export const RefinementView: React.FC<RefinementViewProps> = ({
             className="mt-1 w-full accent-[#1A365D]"
           />
         </div>
+        <label className="mt-2 flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-200">
+          <input
+            type="checkbox"
+            checked={closeHoles}
+            onChange={(e) => setCloseHoles(e.target.checked)}
+            className="rounded accent-[#1A365D]"
+          />
+          Fechar buracos internos da máscara (filtro morfológico 3×3)
+        </label>
         <input
           type="text"
           value={notes}
@@ -1237,7 +1361,7 @@ export const RefinementView: React.FC<RefinementViewProps> = ({
 
       <button
         type="button"
-        disabled={!importedImage || isRefining}
+        disabled={!importedImage || isRefining || !hasEditableSelection}
         onClick={() => void runIa2Local()}
         className="flex w-full items-center justify-center gap-2 rounded-xl bg-slate-800 px-4 py-2.5 text-xs font-semibold text-white disabled:opacity-45 dark:bg-sky-700"
       >
@@ -1248,7 +1372,7 @@ export const RefinementView: React.FC<RefinementViewProps> = ({
       {refinementReport && (
         <div className="space-y-1.5 rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-xs text-emerald-950 dark:border-emerald-800/60 dark:bg-emerald-950/30 dark:text-emerald-100">
           <div className="flex items-center justify-between font-semibold">
-            <span>Parecer da IA 2</span>
+            <span>Parecer da IA 2 ({refinementReport.isNeuralModelActive ? 'Neural' : 'CPU Chamfer'})</span>
             <span>Qualidade borda: {Math.round((refinementReport.edgeQualityScore || 0.9) * 100)}%</span>
           </div>
           <p>{refinementReport.refinementSummary}</p>
@@ -1256,26 +1380,59 @@ export const RefinementView: React.FC<RefinementViewProps> = ({
         </div>
       )}
 
-      <div className="grid grid-cols-2 gap-2">
-        <button
-          type="button"
-          onClick={() => onNavigate('selection')}
-          className="rounded-xl border border-slate-300 py-2.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:text-slate-200"
-        >
-          Rejeitar / Voltar
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            onApproveAndContinue();
-            onNavigate('generation');
-          }}
-          className="flex items-center justify-center gap-1 rounded-xl bg-[#1A365D] py-2.5 text-xs font-semibold text-white"
-        >
-          <CheckCircle2 className="h-3.5 w-3.5" />
-          Aprovar máscaras
-        </button>
-      </div>
+      {!showApprovalConfirm ? (
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              onRejectRefinement?.();
+              onNavigate('selection');
+            }}
+            className="rounded-xl border border-slate-300 py-2.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:text-slate-200"
+          >
+            Rejeitar / Voltar
+          </button>
+          <button
+            type="button"
+            disabled={!hasEditableSelection}
+            onClick={() => setShowApprovalConfirm(true)}
+            className="flex items-center justify-center gap-1 rounded-xl bg-[#1A365D] py-2.5 text-xs font-semibold text-white disabled:opacity-45"
+          >
+            <CheckCircle2 className="h-3.5 w-3.5" />
+            Aprovar máscaras
+          </button>
+        </div>
+      ) : (
+        <div className="space-y-2 rounded-xl border border-[#1A365D]/40 bg-slate-50 p-3 text-xs dark:border-sky-600/50 dark:bg-slate-900">
+          <p className="font-semibold text-slate-900 dark:text-slate-100">
+            Confirmação de Aprovação Manual Segura (IA 2)
+          </p>
+          <p className="text-[11px] text-slate-600 dark:text-slate-300">
+            Alvos: {paintedMaskDataUrl ? 'Pintura manual' : targetLabels.join(', ')} • Travadas:{' '}
+            {lockedLabels.join(', ') || 'nenhuma'} • Feather: {featherPx} px
+          </p>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setShowApprovalConfirm(false)}
+              className="rounded-lg border border-slate-300 py-2 text-xs font-medium text-slate-700 dark:border-slate-700 dark:text-slate-200"
+            >
+              Revisar
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowApprovalConfirm(false);
+                onApproveAndContinue();
+                onNavigate('generation');
+              }}
+              className="rounded-lg bg-[#1A365D] py-2 text-xs font-semibold text-white"
+            >
+              Confirmar e selar
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -1285,6 +1442,8 @@ interface GenerationViewProps extends CommonViewProps {
   regions: DetectedRegionBox[];
   paintedMaskDataUrl: string | null;
   isSelectionApproved: boolean;
+  selectionApprovalMeta?: SelectionApprovalMetadata | null;
+  expectedImageFingerprint?: string;
   refinementReport: RefinementSummaryReport | null;
   positivePrompt: string;
   negativePrompt: string;
@@ -1292,7 +1451,6 @@ interface GenerationViewProps extends CommonViewProps {
   extraPanelFlag?: boolean;
   onPositivePromptChange: (val: string) => void;
   onNegativePromptChange: (val: string) => void;
-  onApproveSelection: () => void;
   onGenerationCompleted: (entry: GenerationHistoryEntry, applyToEditor?: boolean) => void;
 }
 
@@ -1301,6 +1459,8 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
   regions,
   paintedMaskDataUrl,
   isSelectionApproved,
+  selectionApprovalMeta,
+  expectedImageFingerprint,
   refinementReport,
   positivePrompt,
   negativePrompt,
@@ -1308,7 +1468,6 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
   extraPanelFlag,
   onPositivePromptChange,
   onNegativePromptChange,
-  onApproveSelection,
   onGenerationCompleted,
   onNavigate,
   onActionNotice,
@@ -1358,9 +1517,17 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
   }, []);
 
   const paramsOpen = extraPanelFlag || showParams;
-  const targetLabels = regions.filter((r) => r.isTarget).map((r) => r.label);
+  const targetLabels = regions.filter((r) => r.isTarget && !r.isLocked).map((r) => r.label);
   const lockedLabels = regions.filter((r) => r.isLocked).map((r) => r.label);
   const hasAnySelection = Boolean(paintedMaskDataUrl) || regions.length > 0;
+  const hasEditableTarget = Boolean(paintedMaskDataUrl) || targetLabels.length > 0;
+  const isApprovalValid = Boolean(
+    isSelectionApproved &&
+      selectionApprovalMeta &&
+      selectionApprovalMeta.sealSha256 &&
+      (!expectedImageFingerprint ||
+        selectionApprovalMeta.imageFingerprint === expectedImageFingerprint)
+  );
 
   const handleRunFirstAi = async () => {
     if (mode !== 'TXT2IMG' && !importedImage) {
@@ -1371,8 +1538,9 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
       onActionNotice('Digite o prompt positivo descrevendo o resultado desejado.');
       return;
     }
-    if (mode === 'INPAINT' && !paintedMaskDataUrl && regions.length === 0) {
-      const msg = 'Modo INPAINT requer máscara: pinte a área na tela IA 1 / Pincel antes de gerar.';
+    if (mode === 'INPAINT' && !hasEditableTarget) {
+      const msg =
+        'Modo INPAINT requer máscara editável: pinte a área ou desbloqueie ao menos uma região na tela Seleção (IA 1).';
       setErrorBanner(msg);
       reportWebDiagnosticError({
         title: 'INPAINT bloqueado sem máscara',
@@ -1384,16 +1552,18 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
       });
       return;
     }
-    if (hasAnySelection && !isSelectionApproved && mode === 'INPAINT') {
-      const msg = 'Aprove as máscaras selecionadas antes de iniciar o INPAINT.';
+    if ((mode === 'INPAINT' || (mode === 'IMG2IMG' && hasAnySelection)) && !isApprovalValid) {
+      const msg =
+        'Aprovação manual segura pendente ou invalidada após alteração da imagem. Revise e aprove as máscaras na tela Seleção/Refinamento antes de gerar.';
       reportWebDiagnosticError({
-        title: 'Aprovação de máscara pendente',
+        title: 'Aprovação segura pendente',
         whereHappened: 'ScreenCatalogViews.tsx -> GenerationView.handleRunFirstAi',
-        moment: 'Portão de aprovação antes da inferência INPAINT',
+        moment: `Portão de aprovação antes da inferência ${mode}`,
         whatCaused: msg,
-        triggeringCall: 'GenerationView.handleRunFirstAi(isSelectionApproved=false)',
+        triggeringCall: `GenerationView.handleRunFirstAi(isApprovalValid=false, mode=${mode})`,
         severity: 'Bloqueio por Regra / Validação',
       });
+      setErrorBanner(msg);
       onActionNotice(msg);
       return;
     }
@@ -1411,6 +1581,7 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
           engine: engineChoice,
           sourceDataUrl: mode === 'TXT2IMG' ? undefined : importedImage?.dataUrl,
           paintedMaskDataUrl,
+          refinedMaskDataUrl: refinementReport?.refinedMaskDataUrl,
           positivePrompt,
           negativePrompt,
           regions,
@@ -1421,7 +1592,7 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
           scheduler,
           aspectRatio,
           restrictionProfile,
-          featherPx: refinementReport ? 5 : 4,
+          featherPx: refinementReport?.featherPx ?? 4,
         },
         (frac, label) => {
           setProgressFraction(frac);
@@ -1503,6 +1674,7 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
           previousEngine: pass1EngineUsed,
           sourceDataUrl: importedImage?.dataUrl ?? pass1Url,
           paintedMaskDataUrl,
+          refinedMaskDataUrl: refinementReport?.refinedMaskDataUrl,
           positivePrompt,
           negativePrompt,
           regions,
@@ -1513,6 +1685,7 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
           scheduler,
           aspectRatio,
           restrictionProfile,
+          featherPx: refinementReport?.featherPx ?? 4,
         },
         (frac, label) => {
           setProgressFraction(frac);
@@ -1618,6 +1791,11 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
                 • {eng.name}: {eng.available ? 'Instalado e pronto' : `Ausente (${eng.missingFiles.join(', ')})`}
               </p>
             ))}
+            {inferenceStatus.segmentationEngines?.map((seg) => (
+              <p key={seg.id} className={seg.available ? 'text-emerald-800 dark:text-emerald-300' : 'text-amber-700 dark:text-amber-300'}>
+                • {seg.name}: {seg.available ? 'Instalado (neural ativo)' : 'Ausente (fallback heurístico CPU)'}
+              </p>
+            ))}
           </div>
         )}
       </div>
@@ -1662,29 +1840,35 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
         </div>
       )}
 
-      {mode === 'INPAINT' && importedImage && !hasAnySelection && (
+      {mode === 'INPAINT' && importedImage && !hasEditableTarget && (
         <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-          <span>Pinte a máscara (ex.: sobre o buquê) no Pincel/IA 1 antes de executar INPAINT.</span>
+          <span>Pinte a máscara ou selecione uma região editável (não travada) antes de executar INPAINT.</span>
           <button
             type="button"
             onClick={() => onNavigate('selection')}
             className="shrink-0 rounded-lg bg-[#1A365D] px-2.5 py-1 font-semibold text-white"
           >
-            Abrir Pincel
+            Abrir Seleção
           </button>
         </div>
       )}
 
-      {hasAnySelection && !isSelectionApproved && mode === 'INPAINT' && (
+      {(mode === 'INPAINT' || (mode === 'IMG2IMG' && hasAnySelection)) && !isApprovalValid && (
         <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-          <span>Máscara aguarda aprovação explícita antes de gerar INPAINT.</span>
+          <span>Aprovação manual segura pendente. Revise e confirme as máscaras antes de gerar.</span>
           <button
             type="button"
-            onClick={onApproveSelection}
+            onClick={() => onNavigate(refinementReport ? 'refinement' : 'selection')}
             className="shrink-0 rounded-lg bg-amber-700 px-2.5 py-1 font-semibold text-white"
           >
-            Aprovar agora
+            Revisar e aprovar
           </button>
+        </div>
+      )}
+
+      {isApprovalValid && selectionApprovalMeta && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-[10px] text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-200">
+          Selo de aprovação manual ativo: SHA-256 {selectionApprovalMeta.sealSha256.slice(0, 8)} • {selectionApprovalMeta.approvedAtIso}
         </div>
       )}
 

@@ -171,17 +171,32 @@ class MaskRefinementIntegrationTest {
         assertEquals(3, report.afterPackage.version)
         assertFalse(report.afterPackage.approved)
         assertTrue(report.regionDiffs.first { it.regionId == "face" }.skippedBecauseLocked)
-        assertFalse(report.regionDiffs.first { it.regionId == "person" }.skippedBecauseLocked)
+        val personDiff = report.regionDiffs.first { it.regionId == "person" }
+        assertFalse(personDiff.skippedBecauseLocked)
+        assertTrue("Deveria evitar vazamento na região travada sobreposta", personDiff.lockedBleedPreventedPixels > 0)
 
-        // 4. Rejeitar restaura versão anterior v2; aceitar aprova v3
+        // Garante que os pixels no centro da região travada (64,48) foram zerados na máscara refinada de pessoa
+        val refinedPersonFile = File(report.afterPackage.masks.first { it.regionId == "person" }.maskPath)
+        val refinedPersonBmp = android.graphics.BitmapFactory.decodeFile(refinedPersonFile.absolutePath)
+        assertEquals(0, Color.alpha(refinedPersonBmp.getPixel(64, 48)))
+        refinedPersonBmp.recycle()
+
+        // 4. Rejeitar restaura versão anterior v2; aceitar aprova v3 com selo SHA-256 em disco
         val restored = refineSelectionUseCase.rejectAndRestore(savedProj, lockedPkg)
         assertEquals(2, restored.version)
         assertFalse(restored.approved)
+        assertEquals("", restored.approvalSealSha256)
 
         val accepted = refineSelectionUseCase.acceptRefined(savedProj, report.afterPackage)
         assertTrue(accepted.approved)
         assertEquals(3, accepted.version)
+        assertTrue(accepted.approvalSealSha256.length == 64)
+        assertTrue(accepted.verifySafeApproval(requireFilesOnDisk = true).isEmpty())
         assertTrue(RefineSelectionUseCase.GENERATOR_FORBIDDEN)
+
+        // Adulterar o arquivo PNG aprovado em disco deve invalidar o selo criptográfico
+        refinedPersonFile.appendBytes(byteArrayOf(0x01, 0x02))
+        assertFalse(accepted.verifySafeApproval(requireFilesOnDisk = true).isEmpty())
     }
 
     private fun saveBitmap(projectId: String, folder: String, fileName: String, bmp: Bitmap): File {

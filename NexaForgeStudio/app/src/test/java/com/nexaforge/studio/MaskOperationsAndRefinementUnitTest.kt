@@ -3,6 +3,7 @@ package com.nexaforge.studio
 import com.nexaforge.studio.domain.usecase.RefineSelectionUseCase
 import com.nexaforge.studio.engine.segmentation.BrushStrokePoint
 import com.nexaforge.studio.engine.segmentation.MaskOperations
+import com.nexaforge.studio.engine.segmentation.MaskRefinementOptions
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -87,6 +88,40 @@ class MaskOperationsAndRefinementUnitTest {
         assertTrue("Deveria fechar ao menos 1 buraco interno", metrics.holesClosedCount >= 1)
         assertTrue("Pixel do buraco interno deve ser preenchido", metrics.refinedAlpha[7 * w + 7] >= 180)
         assertTrue("Ruído isolado fora da máscara deve ser limpo", metrics.refinedAlpha[1 * w + 1] <= 48)
+
+        val keepHoles = MaskOperations.refineEdgesGuidedByLuminance(
+            alpha = alpha,
+            luma = luma,
+            width = w,
+            height = h,
+            options = MaskRefinementOptions(edgeFeatherRadius = 2, closeHoles = false, cleanIsolatedNoise = false)
+        )
+        assertEquals(0, keepHoles.holesClosedCount)
+    }
+
+    @Test
+    fun subtractLockedMasks_removesLockedAreaAndSafetyMarginPixels() {
+        val w = 16
+        val h = 16
+        val target = IntArray(w * h) { 255 }
+        val locked = IntArray(w * h) { 0 }
+        for (y in 6..9) {
+            for (x in 6..9) {
+                locked[y * w + x] = 255
+            }
+        }
+
+        val (cleaned, prevented) = MaskOperations.subtractLockedMasks(
+            alpha = target,
+            lockedAlphas = listOf(locked),
+            safetyMarginPx = 1,
+            width = w,
+            height = h
+        )
+        assertTrue("Deveria bloquear ao menos a área travada + margem", prevented >= 36)
+        assertEquals(0, cleaned[7 * w + 7])
+        assertEquals(0, cleaned[5 * w + 5])
+        assertEquals(255, cleaned[0])
     }
 
     @Test
@@ -101,3 +136,4 @@ class MaskOperationsAndRefinementUnitTest {
         )
     }
 }
+

@@ -4,6 +4,7 @@ import android.app.Application
 import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
 import com.nexaforge.studio.core.storage.PrivateImageStorage
 import com.nexaforge.studio.customization.PatchRepository
+import com.nexaforge.studio.customization.RestrictionsAccessGuard
 import com.nexaforge.studio.data.db.NexaDatabase
 import com.nexaforge.studio.data.preferences.AppPreferencesStore
 import com.nexaforge.studio.data.repository.ProjectRepository
@@ -40,6 +41,11 @@ class NexaForgeApp : Application() {
     val preferencesStore: AppPreferencesStore by lazy { AppPreferencesStore(this) }
     val privateImageStorage: PrivateImageStorage by lazy { PrivateImageStorage(this) }
     val patchRepository: PatchRepository by lazy { PatchRepository(this) }
+    val restrictionsAccessGuard: RestrictionsAccessGuard by lazy {
+        RestrictionsAccessGuard(
+            historyFile = java.io.File(patchRepository.getWorkspaceRoot(), "restrictions_access_log.json")
+        )
+    }
     val vehicleShowcaseRepository: VehicleShowcaseRepository by lazy { VehicleShowcaseRepository(this) }
     val engineResourceManager: EngineResourceManager by lazy { EngineResourceManager() }
     val aiPipelineCoordinator: AiPipelineCoordinator by lazy {
@@ -149,6 +155,7 @@ class NexaForgeApp : Application() {
         super.onCreate()
         AppDiagnosticsCenter.init(this)
         AppDiagnosticsCenter.installUncaughtExceptionHandler()
+        motorCentral.getWorkspaceRulesPolicy()
         loadNativeBridge()
     }
 

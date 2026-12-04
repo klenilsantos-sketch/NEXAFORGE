@@ -358,6 +358,8 @@ object CodeChangeValidator {
         val stack = ArrayDeque<Char>()
         var inSingleQuote = false
         var inDoubleQuote = false
+        var inTripleDoubleQuote = false
+        var inTripleSingleQuote = false
         var inLineComment = false
         var inBlockComment = false
         var escaped = false
@@ -379,6 +381,24 @@ object CodeChangeValidator {
                     continue
                 }
                 i++
+                continue
+            }
+            if (inTripleDoubleQuote) {
+                if (content.startsWith("\"\"\"", i)) {
+                    inTripleDoubleQuote = false
+                    i += 3
+                } else {
+                    i++
+                }
+                continue
+            }
+            if (inTripleSingleQuote) {
+                if (content.startsWith("'''", i)) {
+                    inTripleSingleQuote = false
+                    i += 3
+                } else {
+                    i++
+                }
                 continue
             }
             if (inSingleQuote) {
@@ -420,6 +440,17 @@ object CodeChangeValidator {
                 continue
             }
 
+            if (content.startsWith("\"\"\"", i)) {
+                inTripleDoubleQuote = true
+                i += 3
+                continue
+            }
+            if (langLabel == "Python" && content.startsWith("'''", i)) {
+                inTripleSingleQuote = true
+                i += 3
+                continue
+            }
+
             when (ch) {
                 '\'' -> inSingleQuote = true
                 '"' -> inDoubleQuote = true
@@ -440,7 +471,7 @@ object CodeChangeValidator {
             i++
         }
 
-        if (inDoubleQuote || inSingleQuote) {
+        if (inDoubleQuote || inSingleQuote || inTripleDoubleQuote || inTripleSingleQuote) {
             errors += "String não fechada em $langLabel."
         }
         if (inBlockComment) {

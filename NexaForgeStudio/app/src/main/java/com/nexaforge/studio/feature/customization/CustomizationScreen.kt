@@ -13,11 +13,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.LockOpen
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
@@ -27,6 +31,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,8 +43,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nexaforge.studio.customization.RestrictionsAccessGuard
+import com.nexaforge.studio.customization.RestrictionsAccessOutcome
+import com.nexaforge.studio.customization.RestrictionsAuthStep
 import com.nexaforge.studio.customization.SourceModule
 import com.nexaforge.studio.engine.core.RestrictionProfileId
 import com.nexaforge.studio.engine.core.RuleScope
@@ -56,13 +67,17 @@ fun CustomizationScreen(
     onSelectModule: (SourceModule) -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onSelectFile: (String) -> Unit,
+    onSelectCentralRestrictionsFile: (String) -> Unit = {},
     onEditorContentChange: (String) -> Unit,
     onClearEditorContent: () -> Unit = {},
     onPasteEditorContent: (String) -> Unit = {},
     onUndoEditorEdit: () -> Unit = {},
+    onRedoEditorEdit: () -> Unit = {},
+    onSearchReplaceEditor: (String, String, Boolean, Boolean) -> Unit = { _, _, _, _ -> },
     onAuthorChange: (String) -> Unit,
     onReasonChange: (String) -> Unit,
     onSaveDraft: () -> Unit,
+    onCreateManualBackup: () -> Unit = {},
     onValidateDraft: () -> Unit,
     onToggleDiff: () -> Unit,
     onApplyWithBackup: () -> Unit,
@@ -77,6 +92,12 @@ fun CustomizationScreen(
     onAddCustomRestrictionRule: (RestrictionProfileId, String, String, RuleScope, String) -> Unit,
     onDeleteCustomRestrictionRule: (RestrictionProfileId, String) -> Unit = { _, _ -> },
     onResetRestrictionProfile: (RestrictionProfileId) -> Unit,
+    onRequestRestrictionsEditAccess: (String) -> Unit = {},
+    onCancelRestrictionsConfirmation: () -> Unit = {},
+    onProceedRestrictionsToAuth: () -> Unit = {},
+    onCancelRestrictionsAuth: () -> Unit = {},
+    onAuthenticateRestrictions: (String, String) -> Boolean = { _, _ -> false },
+    onLockRestrictionsSession: (String) -> Unit = {},
     onNavigateBack: () -> Unit
 ) {
     var activeTab by rememberSaveable { mutableStateOf("Código") }
@@ -84,6 +105,13 @@ fun CustomizationScreen(
     var showPatchDialog by rememberSaveable { mutableStateOf(false) }
     var showHistoryDialog by rememberSaveable { mutableStateOf(false) }
     var showNewRuleDialog by rememberSaveable { mutableStateOf(false) }
+    var showSearchReplacePanel by rememberSaveable { mutableStateOf(false) }
+    var findQueryInput by rememberSaveable { mutableStateOf("") }
+    var replaceValueInput by rememberSaveable { mutableStateOf("") }
+    var findIgnoreCase by rememberSaveable { mutableStateOf(false) }
+    var authUsernameInput by rememberSaveable { mutableStateOf("") }
+    var authPasswordInput by rememberSaveable { mutableStateOf("") }
+    var showAuthPassword by rememberSaveable { mutableStateOf(false) }
     var newFilePath by rememberSaveable { mutableStateOf("plugins/filtro_custom.py") }
     var newFilePurpose by rememberSaveable { mutableStateOf("Função personalizada") }
     var newFileBody by rememberSaveable {
@@ -96,6 +124,21 @@ fun CustomizationScreen(
     var newRuleTerms by rememberSaveable { mutableStateOf("") }
     var newRuleScope by rememberSaveable { mutableStateOf(RuleScope.PROMPT) }
     val clipboard = LocalClipboardManager.current
+
+    val accessState = uiState.restrictionsAccessState
+    val isRestrictionsUnlocked = accessState.isEditUnlocked
+
+    DisposableEffect(Unit) {
+        onDispose {
+            onLockRestrictionsSession("Saída da Central de Personalização")
+        }
+    }
+
+    LaunchedEffect(accessState.step) {
+        if (accessState.step == RestrictionsAuthStep.STEP_2_AUTHENTICATION) {
+            authPasswordInput = ""
+        }
+    }
 
     val snapshot = uiState.selectedSnapshot
     val taskState = when {
@@ -148,7 +191,15 @@ fun CustomizationScreen(
                 listOf("Código", "Restrições").forEach { tab ->
                     FilterChip(
                         selected = activeTab == tab,
-                        onClick = { activeTab = tab },
+                        onClick = {
+                            if (activeTab == "Restrições" && tab != "Restrições" && isRestrictionsUnlocked) {
+                                onLockRestrictionsSession("Saída do painel Restrições")
+                            }
+                            activeTab = tab
+                            if (tab == "Restrições") {
+                                onSelectCentralRestrictionsFile(uiState.centralRestrictionsPath)
+                            }
+                        },
                         label = { Text(tab) }
                     )
                 }
@@ -269,6 +320,40 @@ fun CustomizationScreen(
                         )
                     }
 
+                    val isFileLocked = uiState.isSelectedFileLockedByRestrictionsGuard
+                    if (isFileLocked) {
+                        OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(Icons.Outlined.Lock, contentDescription = null)
+                                    Text(
+                                        text = "Código central de restrições bloqueado para edição",
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                }
+                                Text(
+                                    text = "Modo somente visualização ativo. Para editar, salvar, aplicar ou restaurar restrições, conclua a confirmação e autenticação local offline.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Button(
+                                    onClick = {
+                                        onRequestRestrictionsEditAccess("Edição de ${snapshot.entry.displayName}")
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Desbloquear edição das restrições")
+                                }
+                            }
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -281,7 +366,7 @@ fun CustomizationScreen(
                         }
                         OutlinedButton(
                             onClick = onClearEditorContent,
-                            enabled = !uiState.isBusy && uiState.editorContent.isNotEmpty()
+                            enabled = !isFileLocked && !uiState.isBusy && uiState.editorContent.isNotEmpty()
                         ) {
                             Text("Apagar")
                         }
@@ -292,22 +377,85 @@ fun CustomizationScreen(
                                     onPasteEditorContent(clipText)
                                 }
                             },
-                            enabled = !uiState.isBusy
+                            enabled = !isFileLocked && !uiState.isBusy
                         ) {
                             Text("Colar")
                         }
                         OutlinedButton(
                             onClick = onUndoEditorEdit,
-                            enabled = !uiState.isBusy && uiState.canUndoEditor
+                            enabled = !isFileLocked && !uiState.isBusy && uiState.canUndoEditor
                         ) {
                             Text("Desfazer")
+                        }
+                        OutlinedButton(
+                            onClick = onRedoEditorEdit,
+                            enabled = !isFileLocked && !uiState.isBusy && uiState.canRedoEditor
+                        ) {
+                            Text("Refazer")
+                        }
+                        OutlinedButton(
+                            onClick = { showSearchReplacePanel = !showSearchReplacePanel },
+                            enabled = !isFileLocked && !uiState.isBusy
+                        ) {
+                            Text("Pesquisar / Substituir")
+                        }
+                    }
+
+                    if (showSearchReplacePanel && !isFileLocked) {
+                        OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text("Pesquisar e substituir no código", style = MaterialTheme.typography.labelLarge)
+                                OutlinedTextField(
+                                    value = findQueryInput,
+                                    onValueChange = { findQueryInput = it },
+                                    label = { Text("Pesquisar trecho") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedTextField(
+                                    value = replaceValueInput,
+                                    onValueChange = { replaceValueInput = it },
+                                    label = { Text("Substituir por") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    FilterChip(
+                                        selected = findIgnoreCase,
+                                        onClick = { findIgnoreCase = !findIgnoreCase },
+                                        label = { Text("Ignorar maiúsculas") }
+                                    )
+                                    OutlinedButton(
+                                        onClick = {
+                                            onSearchReplaceEditor(findQueryInput, replaceValueInput, false, findIgnoreCase)
+                                        },
+                                        enabled = findQueryInput.isNotEmpty()
+                                    ) { Text("Substituir 1ª") }
+                                    Button(
+                                        onClick = {
+                                            onSearchReplaceEditor(findQueryInput, replaceValueInput, true, findIgnoreCase)
+                                        },
+                                        enabled = findQueryInput.isNotEmpty()
+                                    ) { Text("Substituir tudo") }
+                                }
+                            }
                         }
                     }
 
                     OutlinedTextField(
                         value = uiState.editorContent,
                         onValueChange = onEditorContentChange,
-                        label = { Text("Editor técnico (${snapshot.entry.language.label} • ${uiState.editorContent.lines().size} linhas)") },
+                        readOnly = isFileLocked,
+                        label = {
+                            val lockLabel = if (isFileLocked) " • SOMENTE LEITURA" else ""
+                            Text("Editor técnico (${snapshot.entry.language.label} • ${uiState.editorContent.lines().size} linhas$lockLabel)")
+                        },
                         textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                         minLines = 10,
                         modifier = Modifier.fillMaxWidth()
@@ -319,17 +467,24 @@ fun CustomizationScreen(
                     ) {
                         OutlinedButton(
                             onClick = onSaveDraft,
-                            enabled = !uiState.isBusy,
+                            enabled = !isFileLocked && !uiState.isBusy,
                             modifier = Modifier.weight(1f)
                         ) {
                             Text("Salvar")
                         }
                         OutlinedButton(
                             onClick = onValidateDraft,
-                            enabled = !uiState.isBusy,
+                            enabled = !isFileLocked && !uiState.isBusy,
                             modifier = Modifier.weight(1f)
                         ) {
                             Text("Validar")
+                        }
+                        OutlinedButton(
+                            onClick = onCreateManualBackup,
+                            enabled = !isFileLocked && !uiState.isBusy,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Backup")
                         }
                     }
 
@@ -345,7 +500,7 @@ fun CustomizationScreen(
                         }
                         Button(
                             onClick = onApplyWithBackup,
-                            enabled = !uiState.isBusy,
+                            enabled = !isFileLocked && !uiState.isBusy,
                             modifier = Modifier.weight(1f)
                         ) {
                             Text(if (snapshot.requiresApkRebuild) "Salvar Patch c/ Backup" else "Aplicar c/ Backup")
@@ -401,6 +556,271 @@ fun CustomizationScreen(
                     }
                 }
             } else {
+                val fmt = SimpleDateFormat("dd/MM HH:mm:ss", Locale.getDefault())
+                OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isRestrictionsUnlocked) Icons.Outlined.LockOpen else Icons.Outlined.Lock,
+                                contentDescription = null
+                            )
+                            Text(
+                                text = if (isRestrictionsUnlocked) {
+                                    "Edição das restrições liberada (Sessão pessoal ativa)"
+                                } else {
+                                    "Painel RESTRIÇÕES protegido (Somente visualização)"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (isRestrictionsUnlocked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Text(
+                            text = if (isRestrictionsUnlocked) {
+                                "Autenticação local concluída (100% offline). Todas as ferramentas do editor estão liberadas; ao sair, o acesso será bloqueado novamente."
+                            } else {
+                                "Para editar o código-fonte central ou modificar regras das restrições, avance pelas 3 etapas locais de confirmação e autenticação offline."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (!isRestrictionsUnlocked) {
+                            Button(
+                                onClick = {
+                                    onSelectCentralRestrictionsFile(uiState.centralRestrictionsPath)
+                                    onRequestRestrictionsEditAccess("Painel RESTRIÇÕES — Código central")
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Editar código e regras das restrições")
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = {
+                                    onLockRestrictionsSession("Sessão de edição encerrada manualmente no painel Restrições.")
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Encerrar edição e bloquear acesso")
+                            }
+                        }
+                    }
+                }
+
+                // Visualizador / Editor completo do Código-Fonte Central das Restrições
+                OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Código-fonte central das restrições",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(
+                                "app/src/main/java/com/nexaforge/studio/engine/core/MotorCentralGeracaoEdicao.kt" to "MotorCentral (Kotlin)",
+                                "rules/nexaforge_rules.json" to "nexaforge_rules.json",
+                                "rules/safeguards_core.json" to "safeguards_core.json"
+                            ).forEach { (path, label) ->
+                                FilterChip(
+                                    selected = uiState.centralRestrictionsPath == path &&
+                                        uiState.selectedSnapshot?.entry?.relativePath == path,
+                                    onClick = { onSelectCentralRestrictionsFile(path) },
+                                    label = { Text(label) }
+                                )
+                            }
+                        }
+
+                        if (isRestrictionsUnlocked) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = uiState.authorInput,
+                                    onValueChange = onAuthorChange,
+                                    label = { Text("Autor") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedTextField(
+                                    value = uiState.reasonInput,
+                                    onValueChange = onReasonChange,
+                                    label = { Text("Motivo") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1.5f)
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { clipboard.setText(AnnotatedString(uiState.editorContent)) },
+                                    enabled = uiState.editorContent.isNotEmpty()
+                                ) { Text("Copiar") }
+                                OutlinedButton(
+                                    onClick = {
+                                        val clipText = clipboard.getText()?.text
+                                        if (!clipText.isNullOrEmpty()) onPasteEditorContent(clipText)
+                                    },
+                                    enabled = !uiState.isBusy
+                                ) { Text("Colar") }
+                                OutlinedButton(
+                                    onClick = onClearEditorContent,
+                                    enabled = !uiState.isBusy && uiState.editorContent.isNotEmpty()
+                                ) { Text("Apagar") }
+                                OutlinedButton(
+                                    onClick = onUndoEditorEdit,
+                                    enabled = !uiState.isBusy && uiState.canUndoEditor
+                                ) { Text("Desfazer") }
+                                OutlinedButton(
+                                    onClick = onRedoEditorEdit,
+                                    enabled = !uiState.isBusy && uiState.canRedoEditor
+                                ) { Text("Refazer") }
+                                OutlinedButton(
+                                    onClick = { showSearchReplacePanel = !showSearchReplacePanel },
+                                    enabled = !uiState.isBusy
+                                ) { Text("Pesquisar/Substituir") }
+                                OutlinedButton(
+                                    onClick = { showCreateDialog = true },
+                                    enabled = !uiState.isBusy
+                                ) { Text("Adicionar função") }
+                                OutlinedButton(
+                                    onClick = onDeleteSelectedIfSafe,
+                                    enabled = !uiState.isBusy
+                                ) { Text("Excluir função") }
+                            }
+
+                            if (showSearchReplacePanel) {
+                                OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text("Pesquisar e substituir", style = MaterialTheme.typography.labelLarge)
+                                        OutlinedTextField(
+                                            value = findQueryInput,
+                                            onValueChange = { findQueryInput = it },
+                                            label = { Text("Pesquisar trecho") },
+                                            singleLine = true,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        OutlinedTextField(
+                                            value = replaceValueInput,
+                                            onValueChange = { replaceValueInput = it },
+                                            label = { Text("Substituir por") },
+                                            singleLine = true,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            FilterChip(
+                                                selected = findIgnoreCase,
+                                                onClick = { findIgnoreCase = !findIgnoreCase },
+                                                label = { Text("Ignorar caixa") }
+                                            )
+                                            OutlinedButton(
+                                                onClick = {
+                                                    onSearchReplaceEditor(findQueryInput, replaceValueInput, false, findIgnoreCase)
+                                                },
+                                                enabled = findQueryInput.isNotEmpty()
+                                            ) { Text("Substituir 1ª") }
+                                            Button(
+                                                onClick = {
+                                                    onSearchReplaceEditor(findQueryInput, replaceValueInput, true, findIgnoreCase)
+                                                },
+                                                enabled = findQueryInput.isNotEmpty()
+                                            ) { Text("Tudo") }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = uiState.editorContent,
+                            onValueChange = onEditorContentChange,
+                            readOnly = !isRestrictionsUnlocked,
+                            label = {
+                                val modeTag = if (isRestrictionsUnlocked) "Editável" else "Somente leitura"
+                                Text("${uiState.centralRestrictionsPath.substringAfterLast('/')} • $modeTag (${uiState.editorContent.lines().size} linhas)")
+                            },
+                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            minLines = 10,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        if (isRestrictionsUnlocked) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = onSaveDraft,
+                                    enabled = !uiState.isBusy,
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("Salvar") }
+                                OutlinedButton(
+                                    onClick = onValidateDraft,
+                                    enabled = !uiState.isBusy,
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("Validar") }
+                                OutlinedButton(
+                                    onClick = onCreateManualBackup,
+                                    enabled = !uiState.isBusy,
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("Criar backup") }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { showHistoryDialog = true },
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("Restaurar versão") }
+                                OutlinedButton(
+                                    onClick = onToggleDiff,
+                                    modifier = Modifier.weight(1f)
+                                ) { Text(if (uiState.showDiff) "Ocultar diff" else "Diff") }
+                                Button(
+                                    onClick = onApplyWithBackup,
+                                    enabled = !uiState.isBusy,
+                                    modifier = Modifier.weight(1.2f)
+                                ) { Text("Aplicar c/ Backup") }
+                            }
+                            val rReport = uiState.validationReport
+                            if (rReport != null) {
+                                Text(
+                                    text = if (rReport.passed) "Validação aprovada" else "Erros: ${rReport.errors.joinToString("; ")}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (rReport.passed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                                )
+                            }
+                            val rDiff = uiState.diffStats
+                            if (uiState.showDiff && rDiff != null) {
+                                Text(
+                                    text = "Diff (+${rDiff.additions} / -${rDiff.deletions} linhas)\n${rDiff.unifiedDiff.take(1500)}",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                                )
+                            }
+                        }
+                    }
+                }
+
                 val rSnap = uiState.restrictionsSnapshot
                 if (rSnap == null) {
                     Text("Carregando perfis de restrição...", style = MaterialTheme.typography.bodyMedium)
@@ -414,7 +834,13 @@ fun CustomizationScreen(
                         RestrictionProfileId.entries.forEach { profileId ->
                             FilterChip(
                                 selected = rSnap.activeProfileId == profileId,
-                                onClick = { onSwitchRestrictionProfile(profileId) },
+                                onClick = {
+                                    if (!isRestrictionsUnlocked) {
+                                        onRequestRestrictionsEditAccess("Alterar perfil de restrição (${profileId.displayName})")
+                                    } else {
+                                        onSwitchRestrictionProfile(profileId)
+                                    }
+                                },
                                 label = { Text(profileId.displayName) }
                             )
                         }
@@ -439,13 +865,25 @@ fun CustomizationScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 OutlinedButton(
-                                    onClick = { showNewRuleDialog = true },
+                                    onClick = {
+                                        if (!isRestrictionsUnlocked) {
+                                            onRequestRestrictionsEditAccess("Adicionar nova regra de restrição")
+                                        } else {
+                                            showNewRuleDialog = true
+                                        }
+                                    },
                                     modifier = Modifier.weight(1f)
                                 ) {
                                     Text("Nova regra")
                                 }
                                 OutlinedButton(
-                                    onClick = { onResetRestrictionProfile(activeProfile.profileId) },
+                                    onClick = {
+                                        if (!isRestrictionsUnlocked) {
+                                            onRequestRestrictionsEditAccess("Restaurar padrão de restrições")
+                                        } else {
+                                            onResetRestrictionProfile(activeProfile.profileId)
+                                        }
+                                    },
                                     modifier = Modifier.weight(1f)
                                 ) {
                                     Text("Restaurar padrão")
@@ -454,7 +892,7 @@ fun CustomizationScreen(
                         }
                     }
 
-                    Text("Regras editáveis do perfil ativo", style = MaterialTheme.typography.titleMedium)
+                    Text("Regras do perfil ativo", style = MaterialTheme.typography.titleMedium)
                     activeProfile.rules.forEach { rule ->
                         var enabledDraft by remember(activeProfile.profileId, rule.id, rule.version) {
                             mutableStateOf(rule.enabled)
@@ -486,14 +924,18 @@ fun CustomizationScreen(
                                     Switch(
                                         checked = enabledDraft,
                                         onCheckedChange = { checked ->
-                                            enabledDraft = checked
-                                            onUpdateRestrictionRule(
-                                                activeProfile.profileId,
-                                                rule.id,
-                                                checked,
-                                                termsDraft,
-                                                limitDraft
-                                            )
+                                            if (!isRestrictionsUnlocked) {
+                                                onRequestRestrictionsEditAccess("Alterar regra '${rule.title}'")
+                                            } else {
+                                                enabledDraft = checked
+                                                onUpdateRestrictionRule(
+                                                    activeProfile.profileId,
+                                                    rule.id,
+                                                    checked,
+                                                    termsDraft,
+                                                    limitDraft
+                                                )
+                                            }
                                         }
                                     )
                                 }
@@ -505,7 +947,8 @@ fun CustomizationScreen(
                                 if (rule.scope == RuleScope.PROMPT) {
                                     OutlinedTextField(
                                         value = termsDraft,
-                                        onValueChange = { termsDraft = it },
+                                        onValueChange = { if (isRestrictionsUnlocked) termsDraft = it },
+                                        readOnly = !isRestrictionsUnlocked,
                                         label = { Text("Termos bloqueados (separados por vírgula)") },
                                         modifier = Modifier.fillMaxWidth(),
                                         minLines = 2
@@ -514,7 +957,8 @@ fun CustomizationScreen(
                                 if (rule.maxNumericLimit != null) {
                                     OutlinedTextField(
                                         value = limitDraft,
-                                        onValueChange = { limitDraft = it },
+                                        onValueChange = { if (isRestrictionsUnlocked) limitDraft = it },
+                                        readOnly = !isRestrictionsUnlocked,
                                         label = { Text("Limite numérico máximo") },
                                         singleLine = true,
                                         modifier = Modifier.fillMaxWidth()
@@ -523,23 +967,31 @@ fun CustomizationScreen(
                                 if (rule.scope == RuleScope.PROMPT || rule.maxNumericLimit != null) {
                                     Button(
                                         onClick = {
-                                            onUpdateRestrictionRule(
-                                                activeProfile.profileId,
-                                                rule.id,
-                                                enabledDraft,
-                                                termsDraft,
-                                                limitDraft
-                                            )
+                                            if (!isRestrictionsUnlocked) {
+                                                onRequestRestrictionsEditAccess("Salvar alteração na regra '${rule.title}'")
+                                            } else {
+                                                onUpdateRestrictionRule(
+                                                    activeProfile.profileId,
+                                                    rule.id,
+                                                    enabledDraft,
+                                                    termsDraft,
+                                                    limitDraft
+                                                )
+                                            }
                                         },
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Text("Validar e salvar regra")
+                                        Text(if (isRestrictionsUnlocked) "Validar e salvar regra" else "Desbloquear para editar regra")
                                     }
                                 }
                                 if (rule.isCustom) {
                                     OutlinedButton(
                                         onClick = {
-                                            onDeleteCustomRestrictionRule(activeProfile.profileId, rule.id)
+                                            if (!isRestrictionsUnlocked) {
+                                                onRequestRestrictionsEditAccess("Excluir regra '${rule.title}'")
+                                            } else {
+                                                onDeleteCustomRestrictionRule(activeProfile.profileId, rule.id)
+                                            }
                                         },
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
@@ -594,7 +1046,30 @@ fun CustomizationScreen(
                         }
                     }
 
-                    val fmt = SimpleDateFormat("dd/MM HH:mm:ss", Locale.getDefault())
+                    OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "Histórico local de tentativas de acesso (${accessState.attemptHistory.size})",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            if (accessState.attemptHistory.isEmpty()) {
+                                Text("Nenhuma tentativa de autenticação registrada ainda.", style = MaterialTheme.typography.bodySmall)
+                            } else {
+                                accessState.attemptHistory.take(10).forEach { attempt ->
+                                    val isDenied = attempt.outcome == RestrictionsAccessOutcome.DENIED
+                                    Text(
+                                        text = "${fmt.format(Date(attempt.timestampMillis))} • ${attempt.outcome.label} • ${attempt.detail}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (isDenied) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     OutlinedCard(modifier = Modifier.fillMaxWidth()) {
                         Column(
                             modifier = Modifier.padding(14.dp),
@@ -617,6 +1092,92 @@ fun CustomizationScreen(
                 }
             }
         }
+    }
+
+    if (accessState.step == RestrictionsAuthStep.STEP_1_CONFIRMATION) {
+        AlertDialog(
+            onDismissRequest = onCancelRestrictionsConfirmation,
+            title = { Text("Etapa 1 de 3 — Confirmação") },
+            text = {
+                Text(
+                    text = RestrictionsAccessGuard.CONFIRMATION_MESSAGE,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(onClick = onProceedRestrictionsToAuth) {
+                    Text("Continuar")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onCancelRestrictionsConfirmation) {
+                    Text("Cancelar")
+                }
+            }
+        )
+    }
+
+    if (accessState.step == RestrictionsAuthStep.STEP_2_AUTHENTICATION) {
+        AlertDialog(
+            onDismissRequest = onCancelRestrictionsAuth,
+            title = { Text("Etapa 2 de 3 — Autenticação Local") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Informe as credenciais locais para liberar o editor do código central de restrições (100% offline).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = authUsernameInput,
+                        onValueChange = { authUsernameInput = it },
+                        label = { Text("Usuário") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = authPasswordInput,
+                        onValueChange = { authPasswordInput = it },
+                        label = { Text("Senha") },
+                        singleLine = true,
+                        visualTransformation = if (showAuthPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showAuthPassword = !showAuthPassword }) {
+                                Icon(
+                                    imageVector = if (showAuthPassword) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                    contentDescription = if (showAuthPassword) "Ocultar senha" else "Mostrar senha"
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (!accessState.errorMessage.isNullOrBlank()) {
+                        Text(
+                            text = "${accessState.errorMessage} (Tentativas negadas: ${accessState.failedAttemptsCount})",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val ok = onAuthenticateRestrictions(authUsernameInput, authPasswordInput)
+                        if (ok) {
+                            authPasswordInput = ""
+                        }
+                    }
+                ) {
+                    Text("Entrar e Liberar Editor")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onCancelRestrictionsAuth) {
+                    Text("Cancelar")
+                }
+            }
+        )
     }
 
     if (showCreateDialog) {
@@ -748,7 +1309,7 @@ fun CustomizationScreen(
                     if (uiState.versionHistory.isEmpty() && uiState.backups.isEmpty()) {
                         Text("Nenhuma versão ou backup gravado ainda para este arquivo.", style = MaterialTheme.typography.bodySmall)
                     } else {
-                        uiState.versionHistory.take(8).forEach { rec ->
+                        uiState.versionHistory.forEach { rec ->
                             OutlinedCard(modifier = Modifier.fillMaxWidth()) {
                                 Column(
                                     modifier = Modifier.padding(10.dp),
@@ -768,6 +1329,61 @@ fun CustomizationScreen(
                                             }
                                         ) { Text("Restaurar backup ${rec.backupId.take(12)}") }
                                     }
+                                }
+                            }
+                        }
+
+                        val versionBackupIds = uiState.versionHistory.mapNotNull { it.backupId }.toSet()
+                        val orphanBackups = uiState.backups.filter { it.backupId !in versionBackupIds }
+                        orphanBackups.forEach { bkp ->
+                            OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = "Backup (${bkp.origin}) • ${formatter.format(Date(bkp.createdAtMillis))}",
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                    Text("${bkp.reason} • Autor: ${bkp.author}", style = MaterialTheme.typography.bodySmall)
+                                    Text("SHA-256: ${bkp.previousSha256.take(14)}…", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+                                    TextButton(
+                                        onClick = {
+                                            showHistoryDialog = false
+                                            onRollbackBackup(bkp.backupId)
+                                        }
+                                    ) { Text("Restaurar backup ${bkp.backupId.take(12)}") }
+                                }
+                            }
+                        }
+                    }
+
+                    if (uiState.deletedBackups.isNotEmpty()) {
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                        Text(
+                            text = "Arquivos customizados excluídos (${uiState.deletedBackups.size})",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        uiState.deletedBackups.forEach { deletedBkp ->
+                            OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = deletedBkp.relativePath,
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                    Text(
+                                        text = "Excluído em ${formatter.format(Date(deletedBkp.createdAtMillis))} • ${deletedBkp.author}",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            showHistoryDialog = false
+                                            onRollbackBackup(deletedBkp.backupId)
+                                        }
+                                    ) { Text("Restaurar arquivo excluído") }
                                 }
                             }
                         }

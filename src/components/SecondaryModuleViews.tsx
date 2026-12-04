@@ -13,12 +13,15 @@ import {
   Cpu,
   Database,
   Download,
+  Eye,
+  EyeOff,
   FilePlus2,
   Heart,
   ImagePlus,
   Loader2,
   Lock,
   MessageSquare,
+  Redo2,
   RotateCcw,
   Save,
   Search,
@@ -26,6 +29,8 @@ import {
   Sliders,
   Sparkles,
   Trash2,
+  Undo2,
+  Unlock,
 } from 'lucide-react';
 import heroShowroomImg from '../assets/images/hero_showroom_cars_1796379780522.jpg';
 import {
@@ -44,6 +49,18 @@ import {
 import { importImageFileToCanvas } from './imageProcessingWeb';
 import { StatusStrip } from './ScreenCatalogViews';
 import { openWebDiagnosticsHistory, reportWebDiagnosticError } from '../engine/diagnosticsBus';
+import {
+  beginRestrictionsEditAuthorization,
+  cancelRestrictionsAuthentication,
+  cancelRestrictionsConfirmation,
+  createInitialRestrictionsAccessState,
+  isCentralRestrictionsCatalogItem,
+  lockRestrictionsEditSession,
+  proceedRestrictionsToAuthentication,
+  RESTRICTIONS_CONFIRMATION_MESSAGE,
+  RestrictionsAccessState,
+  submitRestrictionsCredentials,
+} from '../engine/restrictionsAccessGuard';
 
 interface CommonViewProps {
   onNavigate: (route: ScreenRoute) => void;
@@ -1550,6 +1567,115 @@ interface CustomizationViewProps extends CommonViewProps {
   ) => void;
 }
 
+interface DeletedCatalogEntrySummary {
+  id: string;
+  name: string;
+  relativePath: string;
+  language: string;
+  versionsCount: number;
+}
+
+interface DiffLineEntry {
+  kind: 'context' | 'add' | 'del';
+  text: string;
+}
+
+function computeLineDiff(beforeText: string, afterText: string): {
+  additions: number;
+  deletions: number;
+  lines: DiffLineEntry[];
+} {
+  const aLines = beforeText === '' ? [] : beforeText.split('\n');
+  const bLines = afterText === '' ? [] : afterText.split('\n');
+  if (beforeText === afterText) {
+    return {
+      additions: 0,
+      deletions: 0,
+      lines: aLines.slice(0, 60).map((text) => ({ kind: 'context', text })),
+    };
+  }
+  const m = aLines.length;
+  const n = bLines.length;
+  const ops: DiffLineEntry[] = [];
+  let additions = 0;
+  let deletions = 0;
+
+  // Para arquivos muito longos (> 450 linhas), evita matriz quadrática pesada comparando por índice com lookahead curto
+  if (m * n > 200_000) {
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (aLines[i] === bLines[j]) {
+        ops.push({ kind: 'context', text: aLines[i] });
+        i++;
+        j++;
+      } else {
+        const nextMatchInB = bLines.slice(j + 1, j + 15).indexOf(aLines[i]);
+        const nextMatchInA = aLines.slice(i + 1, i + 15).indexOf(bLines[j]);
+        if (nextMatchInB >= 0 && (nextMatchInA < 0 || nextMatchInB <= nextMatchInA)) {
+          for (let k = 0; k <= nextMatchInB; k++) {
+            ops.push({ kind: 'add', text: bLines[j++] });
+            additions++;
+          }
+        } else if (nextMatchInA >= 0) {
+          for (let k = 0; k <= nextMatchInA; k++) {
+            ops.push({ kind: 'del', text: aLines[i++] });
+            deletions++;
+          }
+        } else {
+          ops.push({ kind: 'del', text: aLines[i++] });
+          ops.push({ kind: 'add', text: bLines[j++] });
+          deletions++;
+          additions++;
+        }
+      }
+    }
+    while (i < m) {
+      ops.push({ kind: 'del', text: aLines[i++] });
+      deletions++;
+    }
+    while (j < n) {
+      ops.push({ kind: 'add', text: bLines[j++] });
+      additions++;
+    }
+  } else {
+    const dp: number[][] = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i][j] =
+          aLines[i] === bLines[j]
+            ? dp[i + 1][j + 1] + 1
+            : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (aLines[i] === bLines[j]) {
+        ops.push({ kind: 'context', text: aLines[i] });
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        ops.push({ kind: 'del', text: aLines[i++] });
+        deletions++;
+      } else {
+        ops.push({ kind: 'add', text: bLines[j++] });
+        additions++;
+      }
+    }
+    while (i < m) {
+      ops.push({ kind: 'del', text: aLines[i++] });
+      deletions++;
+    }
+    while (j < n) {
+      ops.push({ kind: 'add', text: bLines[j++] });
+      additions++;
+    }
+  }
+
+  return { additions, deletions, lines: ops };
+}
+
 export const CustomizationView: React.FC<CustomizationViewProps> = ({
   restrictionProfiles,
   activeRestrictionProfileId,
@@ -1558,6 +1684,7 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
 }) => {
   const [mainTab, setMainTab] = useState<'Catálogo' | 'Restrições'>('Catálogo');
   const [groups, setGroups] = useState<CatalogClassificationGroup[]>([]);
+  const [deletedItems, setDeletedItems] = useState<DeletedCatalogEntrySummary[]>([]);
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [selectedItem, setSelectedItem] = useState<CatalogItemDetail | null>(null);
   const [editorCode, setEditorCode] = useState('');
@@ -1575,10 +1702,56 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
   );
   const [isLoading, setIsLoading] = useState(false);
 
-  // Estados da aba Restrições
+  // Estados da aba Restrições e Proteção Local em 3 etapas
   const [newRuleTitle, setNewRuleTitle] = useState('');
   const [newRuleTerms, setNewRuleTerms] = useState('');
   const [newRuleScope, setNewRuleScope] = useState<RestrictionRuleItem['scope']>('Prompt');
+  const [restrictionsAccess, setRestrictionsAccess] = useState<RestrictionsAccessState>(() =>
+    createInitialRestrictionsAccessState()
+  );
+  const [authUsername, setAuthUsername] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [showAuthPassword, setShowAuthPassword] = useState(false);
+
+  // Editor dedicado do código-fonte central de restrições (painel RESTRIÇÕES)
+  const [restCodeItem, setRestCodeItem] = useState<CatalogItemDetail | null>(null);
+  const [restEditorCode, setRestEditorCode] = useState('');
+  const [restUndoStack, setRestUndoStack] = useState<string[]>([]);
+  const [restRedoStack, setRestRedoStack] = useState<string[]>([]);
+  const [restSaveReason, setRestSaveReason] = useState('Atualização protegida de restrições');
+  const [restShowDiff, setRestShowDiff] = useState(false);
+  const [restShowSearchReplace, setRestShowSearchReplace] = useState(false);
+  const [restFindQuery, setRestFindQuery] = useState('');
+  const [restReplaceValue, setRestReplaceValue] = useState('');
+  const [restShowCreateFn, setRestShowCreateFn] = useState(false);
+  const [restNewFnName, setRestNewFnName] = useState('');
+  const [restNewFnCode, setRestNewFnCode] = useState(
+    'fun regraPersonalizada(entrada: String): Boolean {\n    return entrada.isNotBlank()\n}'
+  );
+
+  // Encerra sessão autorizada automaticamente ao sair da Central de Personalização
+  useEffect(() => {
+    return () => {
+      setRestrictionsAccess((prev) =>
+        lockRestrictionsEditSession(prev, 'Saída do painel Restrições.')
+      );
+    };
+  }, []);
+
+  const fetchCentralRestrictionsCode = useCallback(async () => {
+    try {
+      const resp = await fetch('/api/customization/item?id=rest_general');
+      const data = await resp.json();
+      if (resp.ok) {
+        setRestCodeItem(data);
+        setRestEditorCode(data.code || '');
+        setRestUndoStack([]);
+        setRestRedoStack([]);
+      }
+    } catch {
+      // ignora erro transitório de carregamento inicial
+    }
+  }, []);
 
   const fetchCatalog = useCallback(async () => {
     setIsLoading(true);
@@ -1587,6 +1760,11 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
       const data = await resp.json();
       if (Array.isArray(data.groups)) {
         setGroups(data.groups);
+      }
+      if (Array.isArray(data.deletedItems)) {
+        setDeletedItems(data.deletedItems);
+      } else {
+        setDeletedItems([]);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erro ao carregar catálogo da Central de Personalização.';
@@ -1606,7 +1784,200 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
 
   useEffect(() => {
     void fetchCatalog();
-  }, [fetchCatalog]);
+    void fetchCentralRestrictionsCode();
+  }, [fetchCatalog, fetchCentralRestrictionsCode]);
+
+  const requestRestrictionsUnlock = (targetDesc: string) => {
+    setRestrictionsAccess((prev) => beginRestrictionsEditAuthorization(prev, targetDesc));
+  };
+
+  const handleConfirmRestrictionsStep1 = () => {
+    setAuthPassword('');
+    setRestrictionsAccess((prev) => proceedRestrictionsToAuthentication(prev));
+  };
+
+  const handleCancelRestrictionsStep1 = () => {
+    setRestrictionsAccess((prev) => cancelRestrictionsConfirmation(prev));
+    onActionNotice('Edição de restrições cancelada.');
+  };
+
+  const handleCancelRestrictionsStep2 = () => {
+    setAuthPassword('');
+    setRestrictionsAccess((prev) => cancelRestrictionsAuthentication(prev));
+    onActionNotice('Autenticação local cancelada; painel mantido em somente visualização.');
+  };
+
+  const handleSubmitRestrictionsStep2 = (e: React.FormEvent) => {
+    e.preventDefault();
+    const { granted, nextState } = submitRestrictionsCredentials(
+      restrictionsAccess,
+      authUsername,
+      authPassword
+    );
+    setRestrictionsAccess(nextState);
+    if (granted) {
+      setAuthPassword('');
+      onActionNotice('Autenticação local aprovada. Editor completo de restrições liberado.');
+    } else {
+      onActionNotice(nextState.errorMessage || 'Acesso negado.');
+    }
+  };
+
+  const handleLockRestrictionsSession = (reason = 'Sessão de edição encerrada pelo usuário.') => {
+    setRestrictionsAccess((prev) => lockRestrictionsEditSession(prev, reason));
+    setRestShowSearchReplace(false);
+    setRestShowCreateFn(false);
+    onActionNotice('Sessão de edição das restrições encerrada e bloqueada novamente.');
+  };
+
+  const applyRestCodeMutation = (nextCode: string, notice?: string) => {
+    if (!restrictionsAccess.isEditUnlocked) {
+      requestRestrictionsUnlock('Edição do código central de restrições');
+      return;
+    }
+    if (nextCode === restEditorCode) return;
+    setRestUndoStack((prev) => [...prev.slice(-24), restEditorCode]);
+    setRestRedoStack([]);
+    setRestEditorCode(nextCode);
+    if (notice) onActionNotice(notice);
+  };
+
+  const handleRestUndo = () => {
+    if (!restrictionsAccess.isEditUnlocked || restUndoStack.length === 0) return;
+    const prevCode = restUndoStack[restUndoStack.length - 1];
+    setRestUndoStack((prev) => prev.slice(0, -1));
+    setRestRedoStack((prev) => [...prev.slice(-24), restEditorCode]);
+    setRestEditorCode(prevCode);
+    onActionNotice('Alteração desfeita no editor de restrições.');
+  };
+
+  const handleRestRedo = () => {
+    if (!restrictionsAccess.isEditUnlocked || restRedoStack.length === 0) return;
+    const nextCode = restRedoStack[restRedoStack.length - 1];
+    setRestRedoStack((prev) => prev.slice(0, -1));
+    setRestUndoStack((prev) => [...prev.slice(-24), restEditorCode]);
+    setRestEditorCode(nextCode);
+    onActionNotice('Alteração refeita no editor de restrições.');
+  };
+
+  const handleRestSearchReplace = (replaceAll: boolean) => {
+    if (!restrictionsAccess.isEditUnlocked) {
+      requestRestrictionsUnlock('Pesquisar e substituir no código de restrições');
+      return;
+    }
+    if (!restFindQuery) {
+      onActionNotice('Informe o trecho a pesquisar.');
+      return;
+    }
+    if (!restEditorCode.includes(restFindQuery)) {
+      onActionNotice(`Trecho "${restFindQuery}" não encontrado.`);
+      return;
+    }
+    const updated = replaceAll
+      ? restEditorCode.split(restFindQuery).join(restReplaceValue)
+      : restEditorCode.replace(restFindQuery, restReplaceValue);
+    applyRestCodeMutation(
+      updated,
+      replaceAll
+        ? `Todas as ocorrências de "${restFindQuery}" substituídas.`
+        : `Primeira ocorrência de "${restFindQuery}" substituída.`
+    );
+  };
+
+  const handleRestAddFunction = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!restrictionsAccess.isEditUnlocked) {
+      requestRestrictionsUnlock('Adicionar função nas restrições');
+      return;
+    }
+    const snippet = restNewFnCode.trim();
+    if (!snippet) return;
+    const header = restNewFnName.trim() ? `\n// Função adicionada: ${restNewFnName.trim()}\n` : '\n';
+    applyRestCodeMutation(`${restEditorCode}${header}${snippet}\n`, 'Função adicionada ao editor. Clique em Validar e Salvar.');
+    setRestNewFnName('');
+    setRestShowCreateFn(false);
+  };
+
+  const handleRestCreateBackup = async () => {
+    if (!restrictionsAccess.isEditUnlocked) {
+      requestRestrictionsUnlock('Criar backup do código de restrições');
+      return;
+    }
+    if (!restCodeItem) return;
+    setIsLoading(true);
+    try {
+      const resp = await fetch('/api/customization/backup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: restCodeItem.id,
+          code: restEditorCode,
+          reason: restSaveReason || 'Backup manual no painel Restrições',
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Falha ao criar backup.');
+      onActionNotice(data.message);
+      await fetchCentralRestrictionsCode();
+    } catch (err) {
+      onActionNotice(err instanceof Error ? err.message : 'Erro ao criar backup.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleRestSaveCode = async () => {
+    if (!restrictionsAccess.isEditUnlocked) {
+      requestRestrictionsUnlock('Salvar código central de restrições');
+      return;
+    }
+    if (!restCodeItem) return;
+    setIsLoading(true);
+    try {
+      const resp = await fetch('/api/customization/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: restCodeItem.id,
+          code: restEditorCode,
+          reason: restSaveReason,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Falha na validação/salvamento.');
+      onActionNotice(data.message);
+      await fetchCatalog();
+      await fetchCentralRestrictionsCode();
+    } catch (err) {
+      onActionNotice(err instanceof Error ? err.message : 'Erro ao salvar restrições.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleRestRollback = async (versionId?: string) => {
+    if (!restrictionsAccess.isEditUnlocked) {
+      requestRestrictionsUnlock('Restaurar versão anterior das restrições');
+      return;
+    }
+    if (!restCodeItem) return;
+    setIsLoading(true);
+    try {
+      const resp = await fetch('/api/customization/rollback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: restCodeItem.id, versionId }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Falha ao restaurar versão.');
+      onActionNotice(data.message);
+      await fetchCentralRestrictionsCode();
+    } catch (err) {
+      onActionNotice(err instanceof Error ? err.message : 'Erro ao restaurar versão.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
 
   const openItemEditor = async (itemId: string) => {
     setIsLoading(true);
@@ -1635,6 +2006,13 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
 
   const handleSaveCode = async () => {
     if (!selectedItem) return;
+    if (
+      isCentralRestrictionsCatalogItem(selectedItem.id, selectedItem.relativePath) &&
+      !restrictionsAccess.isEditUnlocked
+    ) {
+      requestRestrictionsUnlock(`Salvar código de restrições (${selectedItem.name})`);
+      return;
+    }
     setIsLoading(true);
     try {
       const resp = await fetch('/api/customization/save', {
@@ -1723,28 +2101,31 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
     }
   };
 
-  const handleRollbackItem = async (versionId?: string) => {
-    if (!selectedItem) return;
+  const handleRollbackItem = async (versionId?: string, overrideId?: string) => {
+    const targetId = overrideId || selectedItem?.id;
+    if (!targetId) return;
     setIsLoading(true);
     try {
       const resp = await fetch('/api/customization/rollback', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: selectedItem.id, versionId }),
+        body: JSON.stringify({ id: targetId, versionId }),
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || 'Falha no rollback.');
       onActionNotice(data.message);
       await fetchCatalog();
-      await openItemEditor(selectedItem.id);
+      if (selectedItem && selectedItem.id === targetId) {
+        await openItemEditor(targetId);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erro ao restaurar versão.';
       reportWebDiagnosticError({
         title: 'Falha ao restaurar versão (rollback)',
         whereHappened: 'SecondaryModuleViews.tsx -> CustomizationView.handleRollbackItem',
-        moment: `Rollback de "${selectedItem.id}" (${versionId ?? 'anterior'})`,
+        moment: `Rollback de "${targetId}" (${versionId ?? 'anterior'})`,
         whatCaused: msg,
-        triggeringCall: `POST /api/customization/rollback (id=${selectedItem.id})`,
+        triggeringCall: `POST /api/customization/rollback (id=${targetId})`,
         error: err,
       });
       onActionNotice(msg);
@@ -1871,7 +2252,12 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
           <button
             key={tab}
             type="button"
-            onClick={() => setMainTab(tab)}
+            onClick={() => {
+              if (mainTab === 'Restrições' && tab !== 'Restrições' && restrictionsAccess.isEditUnlocked) {
+                handleLockRestrictionsSession('Saída da aba Restrições.');
+              }
+              setMainTab(tab);
+            }}
             className={`rounded-lg border py-1.5 text-xs font-semibold ${
               mainTab === tab
                 ? 'border-[#1A365D] bg-[#1A365D] text-white'
@@ -1925,57 +2311,132 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
                 </p>
               </div>
 
-              <div className="grid grid-cols-4 gap-1">
-                <button
-                  type="button"
-                  onClick={() => void handleCopyCode()}
-                  className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white py-1.5 text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
-                >
-                  <Copy className="h-3 w-3" />
-                  Copiar
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handlePasteCode()}
-                  className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white py-1.5 text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
-                >
-                  <ClipboardPaste className="h-3 w-3" />
-                  Colar
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowDiff((d) => !d)}
-                  className="rounded-lg border border-slate-300 bg-white py-1.5 text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
-                >
-                  {showDiff ? 'Editor' : 'Diff'}
-                </button>
-                <button
-                  type="button"
-                  disabled={selectedItem.isProtectedCore || isLoading}
-                  onClick={() => void handleDeleteItem()}
-                  className="flex items-center justify-center gap-1 rounded-lg border border-rose-300 bg-rose-50 py-1.5 text-[11px] font-medium text-rose-700 disabled:opacity-40 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200"
-                >
-                  <Trash2 className="h-3 w-3" />
-                  Excluir
-                </button>
-              </div>
+              {(() => {
+                const isCatalogRestrictionsLocked =
+                  isCentralRestrictionsCatalogItem(selectedItem.id, selectedItem.relativePath) &&
+                  !restrictionsAccess.isEditUnlocked;
+                return (
+                  <>
+                    {isCatalogRestrictionsLocked && (
+                      <div className="rounded-xl border border-amber-300 bg-amber-50 p-2.5 text-xs dark:border-amber-800 dark:bg-amber-950/30">
+                        <p className="flex items-center gap-1.5 font-bold text-amber-900 dark:text-amber-200">
+                          <Lock className="h-3.5 w-3.5" />
+                          Código central de restrições protegido (somente leitura)
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-amber-800 dark:text-amber-300">
+                          Conclua as 3 etapas locais para liberar a edição deste código.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => requestRestrictionsUnlock(`Editar ${selectedItem.name}`)}
+                          className="mt-2 w-full rounded-lg bg-[#1A365D] py-1.5 text-[11px] font-semibold text-white"
+                        >
+                          Desbloquear edição das restrições
+                        </button>
+                      </div>
+                    )}
 
-              {showDiff ? (
-                <div className="max-h-56 overflow-y-auto rounded-xl border border-slate-300 bg-slate-950 p-2.5 font-mono text-[10px] text-slate-200">
-                  <p className="mb-1 text-emerald-400">
-                    Comparação vs código original ({selectedItem.originalCode === editorCode ? 'sem alterações' : 'modificado'}):
-                  </p>
-                  <p className="text-slate-400">Linhas originais: {selectedItem.originalCode.split('\n').length} • Linhas atuais: {editorCode.split('\n').length}</p>
-                  <pre className="mt-2 whitespace-pre-wrap text-sky-200">{editorCode.slice(0, 2000)}</pre>
-                </div>
-              ) : (
-                <textarea
-                  rows={10}
-                  value={editorCode}
-                  onChange={(e) => setEditorCode(e.target.value)}
-                  className="w-full rounded-xl border border-slate-300 bg-slate-950 p-2.5 font-mono text-[11px] leading-relaxed text-slate-100 focus:border-[#1A365D] focus:outline-none dark:border-slate-700"
-                />
-              )}
+                    <div className="grid grid-cols-4 gap-1">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyCode()}
+                        className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white py-1.5 text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                      >
+                        <Copy className="h-3 w-3" />
+                        Copiar
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isCatalogRestrictionsLocked}
+                        onClick={() => void handlePasteCode()}
+                        className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white py-1.5 text-[11px] font-medium text-slate-700 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                      >
+                        <ClipboardPaste className="h-3 w-3" />
+                        Colar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowDiff((d) => !d)}
+                        className="rounded-lg border border-slate-300 bg-white py-1.5 text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                      >
+                        {showDiff ? 'Editor' : 'Diff'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={selectedItem.isProtectedCore || isLoading || isCatalogRestrictionsLocked}
+                        onClick={() => void handleDeleteItem()}
+                        className="flex items-center justify-center gap-1 rounded-lg border border-rose-300 bg-rose-50 py-1.5 text-[11px] font-medium text-rose-700 disabled:opacity-40 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        Excluir
+                      </button>
+                    </div>
+
+                    {showDiff ? (
+                      (() => {
+                        const diffResult = computeLineDiff(selectedItem.originalCode, editorCode);
+                        const visibleLines =
+                          diffResult.additions === 0 && diffResult.deletions === 0
+                            ? diffResult.lines
+                            : diffResult.lines.filter(
+                                (line, idx, arr) =>
+                                  line.kind !== 'context' ||
+                                  arr[idx - 1]?.kind !== 'context' ||
+                                  arr[idx + 1]?.kind !== 'context'
+                              );
+                        return (
+                          <div className="max-h-64 overflow-y-auto rounded-xl border border-slate-300 bg-slate-950 p-2.5 font-mono text-[10px] text-slate-200">
+                            <div className="mb-1.5 flex items-center justify-between border-b border-slate-800 pb-1">
+                              <span className="text-emerald-400">
+                                Diff vs original ({selectedItem.originalCode === editorCode ? 'sem alterações' : `+${diffResult.additions} / -${diffResult.deletions}`})
+                              </span>
+                              <span className="text-slate-400">
+                                {selectedItem.originalCode.split('\n').length} → {editorCode.split('\n').length} linhas
+                              </span>
+                            </div>
+                            <div className="space-y-0.5">
+                              {visibleLines.slice(0, 300).map((entry, idx) => (
+                                <div
+                                  key={`${entry.kind}_${idx}`}
+                                  className={`whitespace-pre-wrap px-1 ${
+                                    entry.kind === 'add'
+                                      ? 'bg-emerald-950/60 text-emerald-300'
+                                      : entry.kind === 'del'
+                                        ? 'bg-rose-950/60 text-rose-300'
+                                        : 'text-slate-400'
+                                  }`}
+                                >
+                                  {entry.kind === 'add' ? '+ ' : entry.kind === 'del' ? '- ' : '  '}
+                                  {entry.text}
+                                </div>
+                              ))}
+                              {visibleLines.length > 300 && (
+                                <p className="pt-1 text-slate-400">
+                                  ... exibindo 300 de {visibleLines.length} linhas de diff.
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()
+                    ) : (
+                      <textarea
+                        rows={10}
+                        readOnly={isCatalogRestrictionsLocked}
+                        value={editorCode}
+                        onChange={(e) => {
+                          if (isCatalogRestrictionsLocked) {
+                            requestRestrictionsUnlock(`Editar ${selectedItem.name}`);
+                            return;
+                          }
+                          setEditorCode(e.target.value);
+                        }}
+                        className="w-full rounded-xl border border-slate-300 bg-slate-950 p-2.5 font-mono text-[11px] leading-relaxed text-slate-100 focus:border-[#1A365D] focus:outline-none dark:border-slate-700"
+                      />
+                    )}
+                  </>
+                );
+              })()}
 
               {showPasteModal && (
                 <div className="space-y-2 rounded-xl border border-[#1A365D]/40 bg-white p-2.5 dark:bg-slate-900">
@@ -2043,17 +2504,19 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
 
               {selectedItem.versions.length > 0 && (
                 <div className="rounded-xl border border-slate-200 bg-white p-2.5 text-[11px] dark:border-slate-800 dark:bg-slate-900">
-                  <p className="font-semibold">Backups automáticos desta função:</p>
-                  <div className="mt-1 space-y-1">
-                    {selectedItem.versions.slice(0, 3).map((v) => (
-                      <div key={v.versionId} className="flex items-center justify-between">
+                  <p className="font-semibold">
+                    Backups automáticos desta função ({selectedItem.versions.length}):
+                  </p>
+                  <div className="mt-1 max-h-40 space-y-1 overflow-y-auto">
+                    {selectedItem.versions.map((v) => (
+                      <div key={v.versionId} className="flex items-center justify-between gap-2">
                         <span className="truncate font-mono text-[10px] text-slate-500">
-                          {v.savedAtIso} • {v.sha256.slice(0, 10)}...
+                          {v.savedAtIso} • {v.sha256.slice(0, 10)}... • {v.reason}
                         </span>
                         <button
                           type="button"
                           onClick={() => void handleRollbackItem(v.versionId)}
-                          className="font-semibold text-[#1A365D] dark:text-sky-300"
+                          className="shrink-0 font-semibold text-[#1A365D] dark:text-sky-300"
                         >
                           Voltar
                         </button>
@@ -2249,6 +2712,32 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
                   </button>
                 ))}
               </div>
+
+              {deletedItems.length > 0 && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50/70 p-3 text-xs dark:border-amber-800 dark:bg-amber-950/30">
+                  <p className="font-bold text-amber-900 dark:text-amber-200">
+                    Itens excluídos com backup ({deletedItems.length})
+                  </p>
+                  <div className="mt-1.5 space-y-1.5">
+                    {deletedItems.map((del) => (
+                      <div key={del.id} className="flex items-center justify-between gap-2 text-[11px]">
+                        <div className="min-w-0">
+                          <p className="truncate font-semibold text-slate-800 dark:text-slate-100">{del.name}</p>
+                          <p className="truncate font-mono text-[10px] text-slate-500">{del.relativePath}</p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isLoading}
+                          onClick={() => void handleRollbackItem(undefined, del.id)}
+                          className="shrink-0 rounded-lg bg-[#1A365D] px-2.5 py-1 text-[10px] font-semibold text-white disabled:opacity-50"
+                        >
+                          Restaurar
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -2256,18 +2745,304 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
 
       {mainTab === 'Restrições' && activeProfile && (
         <div className="space-y-2.5">
+          {/* Status e controle da proteção local em 3 etapas */}
+          <div
+            className={`rounded-xl border p-3 text-xs ${
+              restrictionsAccess.isEditUnlocked
+                ? 'border-emerald-300 bg-emerald-50/70 dark:border-emerald-800 dark:bg-emerald-950/30'
+                : 'border-amber-300 bg-amber-50/70 dark:border-amber-800 dark:bg-amber-950/30'
+            }`}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <p className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-slate-100">
+                  {restrictionsAccess.isEditUnlocked ? (
+                    <Unlock className="h-3.5 w-3.5 text-emerald-600" />
+                  ) : (
+                    <Lock className="h-3.5 w-3.5 text-amber-600" />
+                  )}
+                  {restrictionsAccess.isEditUnlocked
+                    ? 'Modo de edição das restrições liberado'
+                    : 'Painel RESTRIÇÕES protegido (somente visualização)'}
+                </p>
+                <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-300">
+                  {restrictionsAccess.isEditUnlocked
+                    ? 'Autenticação local concluída (100% offline). Ao sair ou encerrar, será exigida nova senha.'
+                    : 'Autenticação local em 3 etapas sem internet ou servidores externos antes de editar regras ou código central.'}
+                </p>
+              </div>
+            </div>
+            <div className="mt-2">
+              {!restrictionsAccess.isEditUnlocked ? (
+                <button
+                  type="button"
+                  onClick={() => requestRestrictionsUnlock('Painel RESTRIÇÕES — Código central')}
+                  className="w-full rounded-lg bg-[#1A365D] py-2 text-xs font-semibold text-white"
+                >
+                  Editar código e regras das restrições
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleLockRestrictionsSession('Sessão de edição encerrada manualmente.')
+                  }
+                  className="w-full rounded-lg border border-slate-300 bg-white py-1.5 text-xs font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                >
+                  Encerrar modo de edição (Bloquear novamente)
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Visualizador / Editor completo do Código-Fonte Central das Restrições */}
+          {restCodeItem && (
+            <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3 text-xs dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex items-center justify-between gap-2">
+                <p className="font-bold text-slate-900 dark:text-slate-100">
+                  Código Central das Restrições
+                </p>
+                <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                  {restrictionsAccess.isEditUnlocked ? 'Editável' : 'Somente leitura'}
+                </span>
+              </div>
+              <p className="font-mono text-[10px] text-slate-500">
+                {restCodeItem.relativePath} • {restEditorCode.split('\n').length} linhas
+              </p>
+
+              {restrictionsAccess.isEditUnlocked && (
+                <>
+                  <div className="grid grid-cols-4 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(restEditorCode);
+                        onActionNotice('Código central copiado.');
+                      }}
+                      className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 py-1 text-[10px] font-medium dark:border-slate-700"
+                    >
+                      <Copy className="h-3 w-3" />
+                      Copiar
+                    </button>
+                    <button
+                      type="button"
+                      disabled={restUndoStack.length === 0}
+                      onClick={handleRestUndo}
+                      className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 py-1 text-[10px] font-medium disabled:opacity-40 dark:border-slate-700"
+                    >
+                      <Undo2 className="h-3 w-3" />
+                      Desfazer
+                    </button>
+                    <button
+                      type="button"
+                      disabled={restRedoStack.length === 0}
+                      onClick={handleRestRedo}
+                      className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 py-1 text-[10px] font-medium disabled:opacity-40 dark:border-slate-700"
+                    >
+                      <Redo2 className="h-3 w-3" />
+                      Refazer
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRestShowSearchReplace((s) => !s)}
+                      className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 py-1 text-[10px] font-medium dark:border-slate-700"
+                    >
+                      <Search className="h-3 w-3" />
+                      Buscar
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setRestShowCreateFn((s) => !s)}
+                      className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 py-1 text-[10px] font-medium dark:border-slate-700"
+                    >
+                      <FilePlus2 className="h-3 w-3" />
+                      Add função
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRestShowDiff((d) => !d)}
+                      className="rounded-lg border border-slate-300 py-1 text-[10px] font-medium dark:border-slate-700"
+                    >
+                      {restShowDiff ? 'Editor' : 'Diff'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isLoading}
+                      onClick={() => void handleRestCreateBackup()}
+                      className="rounded-lg border border-slate-300 py-1 text-[10px] font-medium dark:border-slate-700"
+                    >
+                      Criar backup
+                    </button>
+                  </div>
+
+                  {restShowSearchReplace && (
+                    <div className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50 p-2 dark:border-slate-700 dark:bg-slate-950">
+                      <input
+                        type="text"
+                        value={restFindQuery}
+                        onChange={(e) => setRestFindQuery(e.target.value)}
+                        placeholder="Pesquisar trecho..."
+                        className="w-full rounded border border-slate-300 px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-900"
+                      />
+                      <input
+                        type="text"
+                        value={restReplaceValue}
+                        onChange={(e) => setRestReplaceValue(e.target.value)}
+                        placeholder="Substituir por..."
+                        className="w-full rounded border border-slate-300 px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-900"
+                      />
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleRestSearchReplace(false)}
+                          className="rounded border border-slate-300 py-1 text-[10px] font-semibold dark:border-slate-700"
+                        >
+                          Substituir 1ª
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRestSearchReplace(true)}
+                          className="rounded bg-[#1A365D] py-1 text-[10px] font-semibold text-white"
+                        >
+                          Substituir tudo
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {restShowCreateFn && (
+                    <form
+                      onSubmit={handleRestAddFunction}
+                      className="space-y-1.5 rounded-lg border border-[#1A365D]/40 bg-slate-50 p-2 dark:bg-slate-950"
+                    >
+                      <input
+                        type="text"
+                        value={restNewFnName}
+                        onChange={(e) => setRestNewFnName(e.target.value)}
+                        placeholder="Nome da função a inserir"
+                        className="w-full rounded border border-slate-300 px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-900"
+                      />
+                      <textarea
+                        rows={3}
+                        value={restNewFnCode}
+                        onChange={(e) => setRestNewFnCode(e.target.value)}
+                        className="w-full rounded border border-slate-300 bg-slate-950 p-1.5 font-mono text-[10px] text-slate-100"
+                      />
+                      <button
+                        type="submit"
+                        className="w-full rounded bg-[#1A365D] py-1 text-[10px] font-semibold text-white"
+                      >
+                        Inserir função no código
+                      </button>
+                    </form>
+                  )}
+                </>
+              )}
+
+              {restShowDiff && restrictionsAccess.isEditUnlocked ? (
+                <div className="max-h-48 overflow-y-auto rounded-lg border border-slate-300 bg-slate-950 p-2 font-mono text-[10px] text-slate-200">
+                  {computeLineDiff(restCodeItem.originalCode, restEditorCode).lines
+                    .slice(0, 120)
+                    .map((entry, idx) => (
+                      <div
+                        key={`${entry.kind}_${idx}`}
+                        className={
+                          entry.kind === 'add'
+                            ? 'text-emerald-300'
+                            : entry.kind === 'del'
+                              ? 'text-rose-300'
+                              : 'text-slate-400'
+                        }
+                      >
+                        {entry.kind === 'add' ? '+ ' : entry.kind === 'del' ? '- ' : '  '}
+                        {entry.text}
+                      </div>
+                    ))}
+                </div>
+              ) : (
+                <textarea
+                  rows={8}
+                  readOnly={!restrictionsAccess.isEditUnlocked}
+                  value={restEditorCode}
+                  onChange={(e) => applyRestCodeMutation(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-slate-950 p-2 font-mono text-[10px] leading-relaxed text-slate-100 focus:border-[#1A365D] focus:outline-none dark:border-slate-700"
+                />
+              )}
+
+              {restrictionsAccess.isEditUnlocked && (
+                <>
+                  <input
+                    type="text"
+                    value={restSaveReason}
+                    onChange={(e) => setRestSaveReason(e.target.value)}
+                    placeholder="Motivo da alteração / backup"
+                    className="w-full rounded border border-slate-300 px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-950"
+                  />
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      disabled={isLoading}
+                      onClick={() => void handleRestRollback()}
+                      className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 py-1.5 text-[11px] font-medium dark:border-slate-700"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      Restaurar original
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isLoading}
+                      onClick={() => void handleRestSaveCode()}
+                      className="flex items-center justify-center gap-1 rounded-lg bg-[#1A365D] py-1.5 text-[11px] font-semibold text-white"
+                    >
+                      <Save className="h-3 w-3" />
+                      Validar e Salvar
+                    </button>
+                  </div>
+                  {restCodeItem.versions.length > 0 && (
+                    <div className="max-h-28 space-y-1 overflow-y-auto rounded-lg border border-slate-200 p-2 dark:border-slate-800">
+                      <p className="text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                        Backups e versões anteriores ({restCodeItem.versions.length}):
+                      </p>
+                      {restCodeItem.versions.map((v) => (
+                        <div key={v.versionId} className="flex items-center justify-between gap-2 text-[10px]">
+                          <span className="truncate font-mono text-slate-500">
+                            {v.savedAtIso} • {v.sha256.slice(0, 8)} • {v.reason}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleRestRollback(v.versionId)}
+                            className="shrink-0 font-semibold text-[#1A365D] dark:text-sky-300"
+                          >
+                            Restaurar
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
           <div className="flex gap-1.5 overflow-x-auto pb-1">
             {restrictionProfiles.map((p) => (
               <button
                 key={p.id}
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  if (!restrictionsAccess.isEditUnlocked) {
+                    requestRestrictionsUnlock(`Alterar perfil ativo para ${p.id}`);
+                    return;
+                  }
                   void persistRestrictions(
                     p.id,
                     restrictionProfiles,
                     `Perfil de restrição ativado: ${p.id}.`
-                  )
-                }
+                  );
+                }}
                 className={`shrink-0 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
                   activeRestrictionProfileId === p.id
                     ? 'border-[#1A365D] bg-[#1A365D] text-white'
@@ -2309,6 +3084,10 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
                     disabled={rule.immutable}
                     checked={rule.enabled}
                     onChange={(e) => {
+                      if (!restrictionsAccess.isEditUnlocked) {
+                        requestRestrictionsUnlock(`Alterar regra "${rule.title}"`);
+                        return;
+                      }
                       const updated = restrictionProfiles.map((prof) =>
                         prof.id !== activeProfile.id
                           ? prof
@@ -2334,8 +3113,13 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
                 {!rule.immutable && (
                   <input
                     type="text"
+                    readOnly={!restrictionsAccess.isEditUnlocked}
                     value={rule.blockedTerms.join(', ')}
                     onChange={(e) => {
+                      if (!restrictionsAccess.isEditUnlocked) {
+                        requestRestrictionsUnlock(`Editar termos da regra "${rule.title}"`);
+                        return;
+                      }
                       const terms = e.target.value
                         .split(',')
                         .map((t) => t.trim())
@@ -2352,13 +3136,14 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
                       );
                       onUpdateRestrictions(activeProfile.id, updated);
                     }}
-                    onBlur={() =>
+                    onBlur={() => {
+                      if (!restrictionsAccess.isEditUnlocked) return;
                       void persistRestrictions(
                         activeProfile.id,
                         restrictionProfiles,
                         'Termos de restrição atualizados.'
-                      )
-                    }
+                      );
+                    }}
                     placeholder="Termos bloqueados separados por vírgula"
                     className="mt-2 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-950"
                   />
@@ -2373,6 +3158,7 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
             </p>
             <input
               type="text"
+              readOnly={!restrictionsAccess.isEditUnlocked}
               value={newRuleTitle}
               onChange={(e) => setNewRuleTitle(e.target.value)}
               placeholder="Nome da regra (ex.: Bloquear marcas registradas)"
@@ -2381,12 +3167,14 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
             <div className="flex gap-1.5">
               <input
                 type="text"
+                readOnly={!restrictionsAccess.isEditUnlocked}
                 value={newRuleTerms}
                 onChange={(e) => setNewRuleTerms(e.target.value)}
                 placeholder="Termos separados por vírgula"
                 className="flex-1 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
               />
               <select
+                disabled={!restrictionsAccess.isEditUnlocked}
                 value={newRuleScope}
                 onChange={(e) => setNewRuleScope(e.target.value as RestrictionRuleItem['scope'])}
                 className="rounded-lg border border-slate-300 px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
@@ -2399,6 +3187,10 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
             <button
               type="button"
               onClick={() => {
+                if (!restrictionsAccess.isEditUnlocked) {
+                  requestRestrictionsUnlock('Adicionar nova regra de restrição');
+                  return;
+                }
                 if (!newRuleTitle.trim()) {
                   onActionNotice('Informe o título da nova regra.');
                   return;
@@ -2430,9 +3222,132 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
               }}
               className="w-full rounded-lg bg-[#1A365D] py-2 text-xs font-semibold text-white"
             >
-              Adicionar regra ao perfil {activeProfile.id}
+              {restrictionsAccess.isEditUnlocked
+                ? `Adicionar regra ao perfil ${activeProfile.id}`
+                : 'Desbloquear para adicionar regra'}
             </button>
           </div>
+
+          {/* Histórico local de tentativas de autenticação */}
+          <div className="rounded-xl border border-slate-200 bg-white p-3 text-xs dark:border-slate-800 dark:bg-slate-900">
+            <p className="font-semibold text-slate-900 dark:text-slate-100">
+              Histórico local de tentativas de acesso ({restrictionsAccess.attemptHistory.length})
+            </p>
+            {restrictionsAccess.attemptHistory.length === 0 ? (
+              <p className="mt-1 text-[11px] text-slate-500">
+                Nenhuma tentativa de acesso registrada ainda.
+              </p>
+            ) : (
+              <div className="mt-1.5 max-h-32 space-y-1 overflow-y-auto">
+                {restrictionsAccess.attemptHistory.slice(0, 10).map((item) => (
+                  <p
+                    key={item.attemptId}
+                    className={`text-[10px] ${
+                      item.outcome === 'denied'
+                        ? 'font-medium text-rose-600 dark:text-rose-400'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {item.timestampIso} • {item.detail}
+                  </p>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ETAPA 1 — Janela de Confirmação */}
+      {restrictionsAccess.step === 'step1_confirmation' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl dark:border-slate-700 dark:bg-slate-900">
+            <p className="text-xs font-bold text-[#1A365D] dark:text-sky-300">
+              Etapa 1 de 3 — Confirmação
+            </p>
+            <p className="mt-2 text-xs leading-relaxed text-slate-700 dark:text-slate-200">
+              {RESTRICTIONS_CONFIRMATION_MESSAGE}
+            </p>
+            <div className="mt-4 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={handleCancelRestrictionsStep1}
+                className="rounded-xl border border-slate-300 py-2 text-xs font-semibold text-slate-700 dark:border-slate-700 dark:text-slate-200"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmRestrictionsStep1}
+                className="rounded-xl bg-[#1A365D] py-2 text-xs font-semibold text-white"
+              >
+                Continuar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ETAPA 2 — Janela de Autenticação Local */}
+      {restrictionsAccess.step === 'step2_authentication' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <form
+            onSubmit={handleSubmitRestrictionsStep2}
+            className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+          >
+            <p className="text-xs font-bold text-[#1A365D] dark:text-sky-300">
+              Etapa 2 de 3 — Autenticação Local
+            </p>
+            <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+              Validação 100% offline usando credenciais embutidas no código-fonte.
+            </p>
+            <div className="mt-3 space-y-2">
+              <input
+                type="text"
+                value={authUsername}
+                onChange={(e) => setAuthUsername(e.target.value)}
+                placeholder="Usuário"
+                autoComplete="off"
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+              />
+              <div className="relative">
+                <input
+                  type={showAuthPassword ? 'text' : 'password'}
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                  placeholder="Senha"
+                  autoComplete="off"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 pr-9 text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowAuthPassword((s) => !s)}
+                  className="absolute right-2.5 top-2 text-slate-400"
+                >
+                  {showAuthPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+              {restrictionsAccess.errorMessage && (
+                <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                  {restrictionsAccess.errorMessage} (Tentativas negadas: {restrictionsAccess.failedAttemptsCount})
+                </p>
+              )}
+            </div>
+            <div className="mt-4 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={handleCancelRestrictionsStep2}
+                className="rounded-xl border border-slate-300 py-2 text-xs font-semibold text-slate-700 dark:border-slate-700 dark:text-slate-200"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="rounded-xl bg-[#1A365D] py-2 text-xs font-semibold text-white"
+              >
+                Entrar
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

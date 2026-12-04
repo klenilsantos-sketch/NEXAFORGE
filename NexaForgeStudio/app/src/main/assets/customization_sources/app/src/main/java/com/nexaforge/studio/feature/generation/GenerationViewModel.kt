@@ -97,6 +97,8 @@ data class GenerationUiState(
     val firstPassOutputPath: String? = null,
     val firstPassRequest: GenerationRequest? = null,
     val firstPassMaskAlpha: IntArray? = null,
+    val firstPassMaskWidth: Int = 0,
+    val firstPassMaskHeight: Int = 0,
     val secondPassBitmap: Bitmap? = null,
     val secondPassDecision: Ia2Decision? = null,
     val secondPassExecutedLocalPass: Boolean = false,
@@ -185,7 +187,9 @@ class GenerationViewModel(
                     activeSelection = parsedSelection,
                     selectedRegionIds = defaultTargets,
                     baseImageBitmap = baseBmp,
-                    preservedComparison = null
+                    preservedComparison = null,
+                    activeRestrictionProfileName = motorCentral?.getSnapshot()?.activeProfileId?.displayName
+                        ?: it.activeRestrictionProfileName
                 )
             }
         }
@@ -514,6 +518,8 @@ class GenerationViewModel(
                     taskState = TaskVisualState.PROCESSANDO,
                     progressFraction = 0f,
                     preservedComparison = null,
+                    activeRestrictionProfileName = motorCentral?.getSnapshot()?.activeProfileId?.displayName
+                        ?: it.activeRestrictionProfileName,
                     statusDetail = "Validando limites do backend e preparação ${snapshot.selectedMode.wireValue}...",
                     feedbackMessage = null
                 )
@@ -521,7 +527,8 @@ class GenerationViewModel(
 
             val mappedResult = withContext(Dispatchers.Default) {
                 runCatching {
-                    val weightedSummaryList = PromptWeightEditor.extractWeightedSegments(snapshot.promptPositive)
+                    val weightedSummaryList = PromptWeightEditor
+                        .extractWeightedSegmentsNativeAware(snapshot.promptPositive)
                         .map { "${it.text}:${PromptWeightEditor.formatWeight(it.weight)}" }
                     val maxEdge = snapshot.parameterLimits?.maxWidth ?: 512
                     requestMapper.map(
@@ -615,7 +622,9 @@ class GenerationViewModel(
                             GenerationRequestMapper.compareBitmapsByMask(
                                 original = baseBmp,
                                 generated = generatedBmp,
-                                maskAlpha = mapped.combinedMaskAlpha
+                                maskAlpha = mapped.combinedMaskAlpha,
+                                maskWidth = mapped.maskWidth.takeIf { it > 0 },
+                                maskHeight = mapped.maskHeight.takeIf { it > 0 }
                             )
                         }
                     } else {
@@ -639,6 +648,8 @@ class GenerationViewModel(
                             firstPassOutputPath = result.outputImagePath,
                             firstPassRequest = mapped.request,
                             firstPassMaskAlpha = mapped.combinedMaskAlpha,
+                            firstPassMaskWidth = mapped.maskWidth,
+                            firstPassMaskHeight = mapped.maskHeight,
                             secondPassBitmap = null,
                             secondPassDecision = null,
                             secondPassExecutedLocalPass = false,
@@ -763,6 +774,8 @@ class GenerationViewModel(
                     baseRequest = baseReq,
                     secondPassModelId = secondModelId,
                     maskAlpha = snapshot.firstPassMaskAlpha,
+                    maskWidth = snapshot.firstPassMaskWidth.takeIf { it > 0 } ?: baseReq.width,
+                    maskHeight = snapshot.firstPassMaskHeight.takeIf { it > 0 } ?: baseReq.height,
                     editContextNote = "${baseReq.mode.wireValue} • perfil ${snapshot.activeRestrictionProfileName}",
                     forceSecondPass = forceSecondPass
                 ) { prog ->
@@ -919,13 +932,17 @@ class GenerationViewModel(
     private suspend fun loadSampledBitmap(path: String, maxEdge: Int): Bitmap? = withContext(Dispatchers.IO) {
         val f = File(path)
         if (!f.exists() || !f.isFile) return@withContext null
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(f.absolutePath, opts)
-        var sample = 1
-        while (opts.outWidth / sample > maxEdge * 2 || opts.outHeight / sample > maxEdge * 2) {
-            sample *= 2
+        runCatching {
+            GenerationRequestMapper.decodeOrientedBitmap(f, maxEdge)
+        }.getOrElse {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(f.absolutePath, opts)
+            var sample = 1
+            while (opts.outWidth / sample > maxEdge * 2 || opts.outHeight / sample > maxEdge * 2) {
+                sample *= 2
+            }
+            BitmapFactory.decodeFile(f.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
         }
-        BitmapFactory.decodeFile(f.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
     }
 
     override fun onCleared() {

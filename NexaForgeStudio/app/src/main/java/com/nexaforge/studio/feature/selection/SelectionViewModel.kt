@@ -390,14 +390,24 @@ class SelectionViewModel(
         val project = _uiState.value.activeProject ?: return
         val pkg = _uiState.value.selectionPackage ?: return
         viewModelScope.launch {
-            val approved = runSelectionUseCase.approve(project, pkg)
-            _uiState.update {
-                it.copy(
-                    selectionPackage = approved,
-                    feedbackMessage = "Seleção v${approved.version} aprovada."
-                )
+            runCatching {
+                runSelectionUseCase.approve(project, pkg)
+            }.onSuccess { approved ->
+                _uiState.update {
+                    it.copy(
+                        selectionPackage = approved,
+                        feedbackMessage = "Seleção v${approved.version} aprovada e selada (SHA-256 ${approved.approvalSealSha256.take(8)})."
+                    )
+                }
+                onApproved()
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        taskState = TaskVisualState.ERRO,
+                        feedbackMessage = err.message ?: "Não foi possível aprovar a seleção."
+                    )
+                }
             }
-            onApproved()
         }
     }
 

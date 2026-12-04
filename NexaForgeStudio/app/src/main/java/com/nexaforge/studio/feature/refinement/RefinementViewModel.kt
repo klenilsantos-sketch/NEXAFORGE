@@ -9,6 +9,7 @@ import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
 import com.nexaforge.studio.domain.model.ProjectRecord
 import com.nexaforge.studio.domain.model.SelectionPackage
 import com.nexaforge.studio.domain.usecase.RefineSelectionUseCase
+import com.nexaforge.studio.engine.segmentation.MaskRefinementOptions
 import com.nexaforge.studio.engine.segmentation.MaskRefinementReport
 import com.nexaforge.studio.engine.segmentation.RegionRefinementDiff
 import com.nexaforge.studio.engine.segmentation.SegmentationRepository
@@ -36,6 +37,7 @@ data class RefinementUiState(
     val logs: List<String> = emptyList(),
     val engineUsed: String = "LocalEdgeMattingRefiner (luminance-guided)",
     val externalOnnxInstalled: Boolean = false,
+    val refinementOptions: MaskRefinementOptions = MaskRefinementOptions(),
     val taskState: TaskVisualState = TaskVisualState.AGUARDANDO,
     val statusDetail: String = "IA 2 apenas refina máscaras (não gera imagem)",
     val feedbackMessage: String? = null
@@ -112,9 +114,36 @@ class RefinementViewModel(
         }
     }
 
+    fun updateEdgeFeatherRadius(radius: Int) {
+        _uiState.update {
+            it.copy(
+                refinementOptions = it.refinementOptions.copy(edgeFeatherRadius = radius.coerceIn(0, 4))
+            )
+        }
+    }
+
+    fun toggleCloseHoles() {
+        _uiState.update {
+            it.copy(
+                refinementOptions = it.refinementOptions.copy(closeHoles = !it.refinementOptions.closeHoles)
+            )
+        }
+    }
+
+    fun toggleSuppressLockedBleed() {
+        _uiState.update {
+            it.copy(
+                refinementOptions = it.refinementOptions.copy(
+                    suppressLockedBleed = !it.refinementOptions.suppressLockedBleed
+                )
+            )
+        }
+    }
+
     fun runRefinement() {
         val project = _uiState.value.activeProject ?: return
         val basePackage = _uiState.value.beforePackage ?: return
+        val options = _uiState.value.refinementOptions
 
         activeJob?.cancel()
         activeJob = viewModelScope.launch {
@@ -132,7 +161,7 @@ class RefinementViewModel(
                         statusDetail = "Refinando bordas, vazamentos e buracos..."
                     )
                 }
-                val result = refineSelectionUseCase.execute(project, basePackage)
+                val result = refineSelectionUseCase.execute(project, basePackage, options)
                 result.fold(
                     onSuccess = { report: MaskRefinementReport ->
                         val regionId = _uiState.value.selectedRegionId
@@ -217,14 +246,24 @@ class RefinementViewModel(
         val project = _uiState.value.activeProject ?: return
         val pkgToApprove = _uiState.value.afterPackage ?: _uiState.value.beforePackage ?: return
         viewModelScope.launch {
-            val approved = refineSelectionUseCase.acceptRefined(project, pkgToApprove)
-            _uiState.update {
-                it.copy(
-                    afterPackage = approved,
-                    feedbackMessage = "Máscaras v${approved.version} aprovadas para geração."
-                )
+            runCatching {
+                refineSelectionUseCase.acceptRefined(project, pkgToApprove)
+            }.onSuccess { approved ->
+                _uiState.update {
+                    it.copy(
+                        afterPackage = approved,
+                        feedbackMessage = "Máscaras v${approved.version} aprovadas e seladas (SHA-256 ${approved.approvalSealSha256.take(8)})."
+                    )
+                }
+                onAccepted()
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        taskState = TaskVisualState.ERRO,
+                        feedbackMessage = err.message ?: "Não foi possível aprovar as máscaras."
+                    )
+                }
             }
-            onAccepted()
         }
     }
 

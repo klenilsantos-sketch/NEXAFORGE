@@ -43,6 +43,9 @@ object CodeChangeValidator {
         if (entry.relativePath == "rules/safeguards_core.json") {
             validateCoreSafeguards(candidateContent, errors)
         }
+        if (entry.relativePath == "rules/nexaforge_rules.json") {
+            validateWorkspaceRules(candidateContent, errors)
+        }
 
         when (entry.language) {
             SourceLanguage.KOTLIN -> {
@@ -234,6 +237,43 @@ object CodeChangeValidator {
         }
     }
 
+    private fun validateWorkspaceRules(content: String, errors: MutableList<String>) {
+        val parsed = runCatching { JSONObject(content) }.getOrNull()
+        if (parsed == null) {
+            errors += "rules/nexaforge_rules.json deve ser um objeto JSON válido."
+            return
+        }
+        val activeProfile = parsed.optString("activeProfile").trim()
+        val allowedProfiles = setOf(
+            "familiar",
+            "cinematografico",
+            "cinematográfico",
+            "documentario",
+            "documentário",
+            "personalizado"
+        )
+        if (activeProfile.lowercase() !in allowedProfiles) {
+            errors += "activeProfile inválido em nexaforge_rules.json: '$activeProfile'. Use Familiar, Cinematográfico, Documentário ou Personalizado."
+        }
+        if (parsed.optInt("version", 0) < 1) {
+            errors += "Campo 'version' em nexaforge_rules.json deve ser >= 1."
+        }
+        val editable = parsed.optJSONObject("editableRules")
+        if (editable == null) {
+            errors += "Objeto 'editableRules' obrigatório em nexaforge_rules.json."
+            return
+        }
+        listOf(
+            "preserveLockedRegions",
+            "requireExifOrientationFix",
+            "excludePersonalPhotosFromCodeExports"
+        ).forEach { key ->
+            if (!editable.has(key) || editable.opt(key) !is Boolean) {
+                errors += "Chave booleana '$key' obrigatória em editableRules."
+            }
+        }
+    }
+
     private fun validateJson(content: String, errors: MutableList<String>) {
         val trimmed = content.trim()
         val ok = if (trimmed.startsWith("[")) {
@@ -318,6 +358,8 @@ object CodeChangeValidator {
         val stack = ArrayDeque<Char>()
         var inSingleQuote = false
         var inDoubleQuote = false
+        var inTripleDoubleQuote = false
+        var inTripleSingleQuote = false
         var inLineComment = false
         var inBlockComment = false
         var escaped = false
@@ -339,6 +381,24 @@ object CodeChangeValidator {
                     continue
                 }
                 i++
+                continue
+            }
+            if (inTripleDoubleQuote) {
+                if (content.startsWith("\"\"\"", i)) {
+                    inTripleDoubleQuote = false
+                    i += 3
+                } else {
+                    i++
+                }
+                continue
+            }
+            if (inTripleSingleQuote) {
+                if (content.startsWith("'''", i)) {
+                    inTripleSingleQuote = false
+                    i += 3
+                } else {
+                    i++
+                }
                 continue
             }
             if (inSingleQuote) {
@@ -380,6 +440,17 @@ object CodeChangeValidator {
                 continue
             }
 
+            if (content.startsWith("\"\"\"", i)) {
+                inTripleDoubleQuote = true
+                i += 3
+                continue
+            }
+            if (langLabel == "Python" && content.startsWith("'''", i)) {
+                inTripleSingleQuote = true
+                i += 3
+                continue
+            }
+
             when (ch) {
                 '\'' -> inSingleQuote = true
                 '"' -> inDoubleQuote = true
@@ -400,7 +471,7 @@ object CodeChangeValidator {
             i++
         }
 
-        if (inDoubleQuote || inSingleQuote) {
+        if (inDoubleQuote || inSingleQuote || inTripleDoubleQuote || inTripleSingleQuote) {
             errors += "String não fechada em $langLabel."
         }
         if (inBlockComment) {

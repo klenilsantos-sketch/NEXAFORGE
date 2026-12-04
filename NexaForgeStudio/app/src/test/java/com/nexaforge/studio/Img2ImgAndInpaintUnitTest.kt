@@ -98,4 +98,27 @@ class Img2ImgAndInpaintUnitTest {
         assertTrue(cmp.meanEditedDelta > 0.7f)
         assertFalse(cmp.meanPreservedDelta > 0.01f)
     }
+
+    @Test
+    fun scaleAlphaMaskNearest_resizesMaskAcrossDistinctDimensionsPreservingLockedZeros() {
+        // Máscara 2x2: metade esquerda editável (255), metade direita travada (0)
+        val srcMask = intArrayOf(
+            255, 0,
+            255, 0
+        )
+        val scaled = GenerationRequestMapper.scaleAlphaMaskNearest(
+            maskAlpha = srcMask,
+            srcWidth = 2,
+            srcHeight = 2,
+            dstWidth = 4,
+            dstHeight = 4
+        )
+        assertEquals(16, scaled.size)
+        for (y in 0 until 4) {
+            assertEquals(255, scaled[y * 4 + 0])
+            assertEquals(255, scaled[y * 4 + 1])
+            assertEquals(0, scaled[y * 4 + 2])
+            assertEquals(0, scaled[y * 4 + 3])
+        }
+    }
 }

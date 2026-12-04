@@ -102,6 +102,7 @@ export interface DetectedRegionBox {
     w: number;
     h: number;
   };
+  maskDataUrl?: string;
   isTarget: boolean;
   isLocked: boolean;
 }
@@ -112,8 +113,23 @@ export interface RefinementSummaryReport {
   leakPreventionNote: string;
   refinedPromptDirective: string;
   refinedOverlayDataUrl?: string;
+  refinedMaskDataUrl?: string;
+  featherPx: number;
+  closeHoles: boolean;
+  isNeuralModelActive?: boolean;
+  leakPreventedPixels?: number;
   approvedReady: boolean;
   modelUsed: string;
+}
+
+export interface SelectionApprovalMetadata {
+  approvedAtIso: string;
+  sealSha256: string;
+  imageFingerprint: string;
+  targetLabels: string[];
+  lockedLabels: string[];
+  hasManualBrush: boolean;
+  hasIa2Refinement: boolean;
 }
 
 export interface GenerationHistoryEntry {

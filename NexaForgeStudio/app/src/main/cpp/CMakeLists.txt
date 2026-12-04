@@ -44,6 +44,12 @@ target_link_libraries(
 # ==============================================================================
 set(NEXAFORGE_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 option(NEXAFORGE_FETCH_DEPS "Baixar automaticamente dependências C++ de terceiros via FetchContent" OFF)
+option(NEXAFORGE_BUILD_SD_FROM_SOURCE "Compilar libstable_diffusion_core.so do código-fonte C++ em vez de usar o binário pré-compilado em jniLibs" OFF)
+
+set(NEXAFORGE_PREBUILT_SD_CORE "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libstable_diffusion_core.so")
+if(EXISTS "${NEXAFORGE_PREBUILT_SD_CORE}" AND NOT NEXAFORGE_BUILD_SD_FROM_SOURCE)
+    message(STATUS "NexaForge: Usando motor nativo pré-compilado ${NEXAFORGE_PREBUILT_SD_CORE} (defina -DNEXAFORGE_BUILD_SD_FROM_SOURCE=ON para recompilar do C++).")
+else()
 
 set(NEXAFORGE_HAS_THIRD_PARTY TRUE)
 foreach(_dep IN ITEMS cpp-httplib json stb xtl xsimd xtensor xtensor-blas mnn tokenizers-cpp)
@@ -152,4 +158,5 @@ else()
         "(third_party completo=${NEXAFORGE_HAS_THIRD_PARTY}, cargo='${NEXAFORGE_CARGO}'). "
         "Execute ./scripts/fetch_native_deps.sh e instale rustup + target aarch64-linux-android, "
         "ou compile com -DNEXAFORGE_FETCH_DEPS=ON.")
+endif()
 endif()

@@ -2,6 +2,8 @@ package com.nexaforge.studio.domain.model
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.security.MessageDigest
 
 enum class RegionCategory(val displayName: String) {
     PERSON("Pessoa"),
@@ -78,7 +80,9 @@ data class SelectionPackage(
     val approved: Boolean,
     val engineSummary: String,
     val requestedPromptSummary: String = "",
-    val matchedRegionIds: List<String> = emptyList()
+    val matchedRegionIds: List<String> = emptyList(),
+    val approvedAtMillis: Long = 0L,
+    val approvalSealSha256: String = ""
 ) {
     fun validateContract(): List<String> {
         val errors = mutableListOf<String>()
@@ -97,6 +101,87 @@ data class SelectionPackage(
         return errors
     }
 
+    /**
+     * Calcula selo SHA-256 determinístico vinculando projeto, dimensões, versão, estado
+     * das regiões (locked/editable) e, quando solicitado, os bytes reais dos arquivos PNG.
+     */
+    fun computeApprovalSeal(includeDiskFileHashes: Boolean = true): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val header = listOf(
+            projectId,
+            originalImagePath,
+            imageWidth.toString(),
+            imageHeight.toString(),
+            version.toString()
+        ).joinToString("|")
+        digest.update(header.toByteArray(Charsets.UTF_8))
+
+        masks.sortedBy { it.regionId }.forEach { mask ->
+            val meta = listOf(
+                mask.regionId,
+                mask.label,
+                mask.category.name,
+                mask.maskPath,
+                mask.editable.toString(),
+                mask.locked.toString(),
+                String.format(java.util.Locale.US, "%.5f", mask.coverageFraction)
+            ).joinToString("|")
+            digest.update(meta.toByteArray(Charsets.UTF_8))
+            if (includeDiskFileHashes) {
+                val file = File(mask.maskPath)
+                if (file.isFile && file.length() > 0L) {
+                    digest.update(file.readBytes())
+                } else {
+                    digest.update("MISSING_FILE".toByteArray(Charsets.UTF_8))
+                }
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun withSafeApproval(
+        nowMillis: Long = System.currentTimeMillis(),
+        includeDiskFileHashes: Boolean = true
+    ): SelectionPackage {
+        val seal = computeApprovalSeal(includeDiskFileHashes = includeDiskFileHashes)
+        return copy(
+            approved = true,
+            approvedAtMillis = nowMillis,
+            approvalSealSha256 = seal
+        )
+    }
+
+    /**
+     * Verifica se o pacote possui aprovação explícita válida e íntegra.
+     * Detecta adulteração de versão, alteração em região travada/editável ou modificação de PNG em disco.
+     */
+    fun verifySafeApproval(requireFilesOnDisk: Boolean = true): List<String> {
+        val errors = validateContract().toMutableList()
+        if (!approved) {
+            errors += "Seleção ainda não foi aprovada manualmente pelo usuário"
+            return errors
+        }
+        if (approvalSealSha256.isBlank()) {
+            errors += "Selo criptográfico SHA-256 de aprovação ausente"
+            return errors
+        }
+        if (requireFilesOnDisk) {
+            masks.forEach { mask ->
+                val f = File(mask.maskPath)
+                if (!f.exists() || !f.isFile || f.length() <= 0L) {
+                    errors += "Arquivo da máscara '${mask.label}' ausente em disco: ${mask.maskPath}"
+                }
+            }
+        }
+        if (errors.isEmpty()) {
+            val expected = computeApprovalSeal(includeDiskFileHashes = requireFilesOnDisk)
+            if (expected != approvalSealSha256) {
+                errors += "Selo de aprovação SHA-256 inválido ou máscara modificada após aprovação"
+            }
+        }
+        return errors
+    }
+
     fun toJsonString(): String {
         val root = JSONObject()
         root.put("projectId", projectId)
@@ -106,6 +191,8 @@ data class SelectionPackage(
         root.put("exifOrientationCorrected", exifOrientationCorrected)
         root.put("version", version)
         root.put("approved", approved)
+        root.put("approvedAtMillis", approvedAtMillis)
+        root.put("approvalSealSha256", approvalSealSha256)
         root.put("engineSummary", engineSummary)
         root.put("requestedPromptSummary", requestedPromptSummary)
         val matchedArr = JSONArray()
@@ -285,7 +372,9 @@ data class SelectionPackage(
                 approved = root.getBoolean("approved"),
                 engineSummary = root.optString("engineSummary", ""),
                 requestedPromptSummary = root.optString("requestedPromptSummary", ""),
-                matchedRegionIds = matchedList
+                matchedRegionIds = matchedList,
+                approvedAtMillis = root.optLong("approvedAtMillis", 0L),
+                approvalSealSha256 = root.optString("approvalSealSha256", "")
             )
         }
     }

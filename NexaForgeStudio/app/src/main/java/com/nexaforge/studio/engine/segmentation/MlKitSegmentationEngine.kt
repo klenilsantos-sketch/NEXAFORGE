@@ -2,14 +2,15 @@ package com.nexaforge.studio.engine.segmentation
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import com.google.android.gms.tasks.Task
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.Face
+import com.google.mlkit.vision.face.FaceContour
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
@@ -22,23 +23,29 @@ import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.SegmentationMask
 import com.google.mlkit.vision.segmentation.Segmenter
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
 import com.nexaforge.studio.core.storage.PrivateImageStorage
 import com.nexaforge.studio.domain.model.Landmark
 import com.nexaforge.studio.domain.model.RegionCategory
 import com.nexaforge.studio.domain.model.RegionMask
 import com.nexaforge.studio.domain.model.SelectionPackage
 import com.nexaforge.studio.domain.model.UnrecognizedRegion
+import com.nexaforge.studio.engine.generation.GenerationRequestMapper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import org.tensorflow.lite.DataType
+import org.tensorflow.lite.Interpreter
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.exp
 import kotlin.math.roundToInt
 
 class MlKitSegmentationEngine(
@@ -61,10 +68,20 @@ class MlKitSegmentationEngine(
         bundledPersonSegmentationAvailable = true,
         bundledPoseDetectionAvailable = true,
         bundledFaceDetectionAvailable = true,
-        optionalMulticlassModelInstalled = File(optionalModelsDir, "selfie_multiclass_256x256.tflite").isFile,
-        optionalHairModelInstalled = File(optionalModelsDir, "hair_segmenter.tflite").isFile,
-        optionalRefinerModelInstalled = File(optionalModelsDir, "u2net_human_seg.onnx").isFile
+        optionalMulticlassModelInstalled = isValidTfliteModel("selfie_multiclass_256x256.tflite"),
+        optionalHairModelInstalled = isValidTfliteModel("hair_segmenter.tflite"),
+        optionalRefinerModelInstalled = isValidModelFile("u2net_human_seg.onnx")
     )
+
+    private fun isValidTfliteModel(fileName: String): Boolean {
+        val f = File(optionalModelsDir, fileName)
+        return f.isFile && f.length() > 1024L
+    }
+
+    private fun isValidModelFile(fileName: String): Boolean {
+        val f = File(optionalModelsDir, fileName)
+        return f.isFile && f.length() > 1024L
+    }
 
     override suspend fun analyze(
         imagePath: String,
@@ -80,8 +97,8 @@ class MlKitSegmentationEngine(
             "Imagem do projeto não encontrada: $imagePath"
         }
 
-        val bitmap = BitmapFactory.decodeFile(sourceFile.absolutePath)
-            ?: throw IOException("Falha ao decodificar imagem para segmentação.")
+        // Corrige rotação/espelhamento EXIF na decodificação para alinhar IA 1 com geração e editor
+        val bitmap = GenerationRequestMapper.decodeOrientedBitmap(sourceFile, maxEdge = 1600)
 
         try {
             val width = bitmap.width
@@ -124,7 +141,7 @@ class MlKitSegmentationEngine(
                 )
             }
 
-            // Rosto (ML Kit Face Detection)
+            // Rosto (ML Kit Face Detection com contorno real FaceContour.FACE)
             if (faceResult.isNotEmpty()) {
                 val faceMask = buildFaceMask(
                     faces = faceResult,
@@ -185,9 +202,90 @@ class MlKitSegmentationEngine(
                 }
             }
 
-            // Modelos opcionais não embutidos (Cabelo, Roupa): nunca simular sem pesos instalados
+            // Execução neural real via TFLite se selfie_multiclass_256x256.tflite / hair_segmenter.tflite estiverem instalados
             val capabilities = inspectCapabilities()
-            if (!capabilities.optionalHairModelInstalled && !capabilities.optionalMulticlassModelInstalled) {
+            val activeEngines = mutableListOf("ML Kit Selfie + Pose + Face (offline bundled)")
+            var hairGenerated = false
+            var clothingGenerated = false
+
+            if (capabilities.optionalMulticlassModelInstalled) {
+                coroutineContext.ensureActive()
+                val multiclassFile = File(optionalModelsDir, "selfie_multiclass_256x256.tflite")
+                runCatching {
+                    val multiMasks = runSelfieMulticlassTflite(
+                        modelFile = multiclassFile,
+                        bitmap = bitmap,
+                        targetWidth = width,
+                        targetHeight = height,
+                        projectId = effectiveProjectId,
+                        folder = masksDirFolder
+                    )
+                    activeEngines += "TFLite Selfie Multiclass (256x256)"
+                    multiMasks.forEach { m ->
+                        masks += m
+                        confidenceMap[m.regionId] = m.confidence
+                        if (m.category == RegionCategory.HAIR) hairGenerated = true
+                        if (m.category == RegionCategory.CLOTHING) clothingGenerated = true
+                    }
+                }.onFailure { err ->
+                    val msg = err.message ?: err.javaClass.simpleName
+                    AppDiagnosticsCenter.reportError(
+                        title = "Falha ao executar selfie_multiclass_256x256.tflite",
+                        whereHappened = "MlKitSegmentationEngine.runSelfieMulticlassTflite",
+                        moment = "Segmentação neural multiclasse opcional na IA 1",
+                        whatCaused = msg,
+                        triggeringCall = "MlKitSegmentationEngine.analyze(projectId=$effectiveProjectId)",
+                        throwable = err
+                    )
+                    unrecognized += UnrecognizedRegion(
+                        regionId = "multiclass_tflite_error",
+                        label = "Multiclasse (Cabelo/Roupa)",
+                        reason = "Erro ao executar selfie_multiclass_256x256.tflite: $msg",
+                        isMissingModel = false
+                    )
+                }
+            }
+
+            if (!hairGenerated && capabilities.optionalHairModelInstalled) {
+                coroutineContext.ensureActive()
+                val hairFile = File(optionalModelsDir, "hair_segmenter.tflite")
+                runCatching {
+                    val hairMask = runHairSegmenterTflite(
+                        modelFile = hairFile,
+                        bitmap = bitmap,
+                        targetWidth = width,
+                        targetHeight = height,
+                        projectId = effectiveProjectId,
+                        folder = masksDirFolder
+                    )
+                    activeEngines += "TFLite Hair Segmenter"
+                    if (hairMask != null) {
+                        masks += hairMask
+                        confidenceMap[hairMask.regionId] = hairMask.confidence
+                        hairGenerated = true
+                    } else {
+                        unrecognized += UnrecognizedRegion(
+                            regionId = "hair_not_found",
+                            label = "Cabelo",
+                            reason = "Modelo hair_segmenter.tflite não identificou área de cabelo visível.",
+                            isOccluded = true
+                        )
+                    }
+                }.onFailure { err ->
+                    val msg = err.message ?: err.javaClass.simpleName
+                    AppDiagnosticsCenter.reportError(
+                        title = "Falha ao executar hair_segmenter.tflite",
+                        whereHappened = "MlKitSegmentationEngine.runHairSegmenterTflite",
+                        moment = "Segmentação neural de cabelo opcional na IA 1",
+                        whatCaused = msg,
+                        triggeringCall = "MlKitSegmentationEngine.analyze(projectId=$effectiveProjectId)",
+                        throwable = err
+                    )
+                }
+            }
+
+            // Nunca simular cabelo ou roupa se pesos neurais opcionais não estiverem instalados
+            if (!hairGenerated && !capabilities.optionalHairModelInstalled && !capabilities.optionalMulticlassModelInstalled) {
                 unrecognized += UnrecognizedRegion(
                     regionId = "hair_model_missing",
                     label = "Cabelo",
@@ -195,7 +293,7 @@ class MlKitSegmentationEngine(
                     isMissingModel = true
                 )
             }
-            if (!capabilities.optionalMulticlassModelInstalled) {
+            if (!clothingGenerated && !capabilities.optionalMulticlassModelInstalled) {
                 unrecognized += UnrecognizedRegion(
                     regionId = "clothing_model_missing",
                     label = "Roupa",
@@ -223,7 +321,9 @@ class MlKitSegmentationEngine(
                 manualEdits = previous?.manualEdits ?: emptyList(),
                 version = version,
                 approved = false,
-                engineSummary = "ML Kit Selfie + Pose + Face (offline bundled)",
+                approvedAtMillis = 0L,
+                approvalSealSha256 = "",
+                engineSummary = activeEngines.joinToString(" + "),
                 requestedPromptSummary = promptAnalysis.summary,
                 matchedRegionIds = promptAnalysis.matchedRegionIds
             )
@@ -273,6 +373,307 @@ class MlKitSegmentationEngine(
                 .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
                 .build()
         ).also { faceDetector = it }
+    }
+
+    /**
+     * Executa inferência real TFLite para MediaPipe Selfie Multiclass (`selfie_multiclass_256x256.tflite`):
+     * Classes padrão MediaPipe: 0=fundo, 1=cabelo, 2=pele corporal, 3=pele rosto, 4=roupas, 5=acessórios/outros.
+     * Fecha o Interpreter ao término para respeitar o teto de 4 GB RAM.
+     */
+    private fun runSelfieMulticlassTflite(
+        modelFile: File,
+        bitmap: Bitmap,
+        targetWidth: Int,
+        targetHeight: Int,
+        projectId: String,
+        folder: String
+    ): List<RegionMask> {
+        val options = Interpreter.Options().apply { numThreads = 2 }
+        val interpreter = Interpreter(modelFile, options)
+        try {
+            val inTensor = interpreter.getInputTensor(0)
+            val inShape = inTensor.shape() // [1, H, W, C]
+            val inH = inShape.getOrElse(1) { 256 }.coerceAtLeast(32)
+            val inW = inShape.getOrElse(2) { 256 }.coerceAtLeast(32)
+            val inC = inShape.getOrElse(3) { 3 }.coerceIn(3, 4)
+            val inType = inTensor.dataType()
+
+            val outTensor = interpreter.getOutputTensor(0)
+            val outShape = outTensor.shape() // [1, H, W, NumClasses]
+            val outH = outShape.getOrElse(1) { inH }
+            val outW = outShape.getOrElse(2) { inW }
+            val numClasses = outShape.getOrElse(3) { 6 }.coerceAtLeast(2)
+
+            val inputBuf = prepareTfliteInputBuffer(bitmap, inW, inH, inC, inType)
+            val outputFloat = Array(1) { Array(outH) { Array(outW) { FloatArray(numClasses) } } }
+            interpreter.run(inputBuf, outputFloat)
+
+            val probs = normalizeClassProbabilities(outputFloat[0], outW, outH, numClasses)
+            val resultMasks = mutableListOf<RegionMask>()
+
+            // Classe 1: Cabelo
+            buildClassRegionMask(
+                probs = probs,
+                classIdx = 1,
+                inW = outW,
+                inH = outH,
+                targetWidth = targetWidth,
+                targetHeight = targetHeight,
+                projectId = projectId,
+                folder = folder,
+                fileName = "mask_hair_tflite.png",
+                regionId = "hair",
+                label = "Cabelo (TFLite)",
+                category = RegionCategory.HAIR,
+                minCoverage = 0.004f
+            )?.let { resultMasks += it }
+
+            // Classe 4: Roupas
+            if (numClasses > 4) {
+                buildClassRegionMask(
+                    probs = probs,
+                    classIdx = 4,
+                    inW = outW,
+                    inH = outH,
+                    targetWidth = targetWidth,
+                    targetHeight = targetHeight,
+                    projectId = projectId,
+                    folder = folder,
+                    fileName = "mask_clothing_tflite.png",
+                    regionId = "clothing",
+                    label = "Roupas (TFLite)",
+                    category = RegionCategory.CLOTHING,
+                    minCoverage = 0.008f
+                )?.let { resultMasks += it }
+            }
+
+            // Classe 2: Pele Corporal
+            if (numClasses > 2) {
+                buildClassRegionMask(
+                    probs = probs,
+                    classIdx = 2,
+                    inW = outW,
+                    inH = outH,
+                    targetWidth = targetWidth,
+                    targetHeight = targetHeight,
+                    projectId = projectId,
+                    folder = folder,
+                    fileName = "mask_body_skin_tflite.png",
+                    regionId = "body_skin",
+                    label = "Pele / Corpo (TFLite)",
+                    category = RegionCategory.BODY_PART,
+                    minCoverage = 0.008f
+                )?.let { resultMasks += it }
+            }
+
+            return resultMasks
+        } finally {
+            runCatching { interpreter.close() }
+        }
+    }
+
+    /**
+     * Executa inferência real TFLite para segmentação dedicada de cabelo (`hair_segmenter.tflite`).
+     */
+    private fun runHairSegmenterTflite(
+        modelFile: File,
+        bitmap: Bitmap,
+        targetWidth: Int,
+        targetHeight: Int,
+        projectId: String,
+        folder: String
+    ): RegionMask? {
+        val options = Interpreter.Options().apply { numThreads = 2 }
+        val interpreter = Interpreter(modelFile, options)
+        try {
+            val inTensor = interpreter.getInputTensor(0)
+            val inShape = inTensor.shape()
+            val inH = inShape.getOrElse(1) { 512 }.coerceAtLeast(32)
+            val inW = inShape.getOrElse(2) { 512 }.coerceAtLeast(32)
+            val inC = inShape.getOrElse(3) { 3 }.coerceIn(3, 4)
+            val inType = inTensor.dataType()
+
+            val outTensor = interpreter.getOutputTensor(0)
+            val outShape = outTensor.shape()
+            val outH = outShape.getOrElse(1) { inH }
+            val outW = outShape.getOrElse(2) { inW }
+            val numClasses = outShape.getOrElse(3) { 2 }.coerceAtLeast(1)
+
+            val inputBuf = prepareTfliteInputBuffer(bitmap, inW, inH, inC, inType)
+            val outputFloat = Array(1) { Array(outH) { Array(outW) { FloatArray(numClasses) } } }
+            interpreter.run(inputBuf, outputFloat)
+
+            val probs = if (numClasses == 1) {
+                Array(outH) { y ->
+                    Array(outW) { x ->
+                        val raw = outputFloat[0][y][x][0]
+                        val p = if (raw in 0f..1f) raw else (1f / (1f + exp(-raw)))
+                        floatArrayOf(p)
+                    }
+                }
+            } else {
+                normalizeClassProbabilities(outputFloat[0], outW, outH, numClasses)
+            }
+            val hairIdx = if (numClasses == 1) 0 else 1
+
+            return buildClassRegionMask(
+                probs = probs,
+                classIdx = hairIdx,
+                inW = outW,
+                inH = outH,
+                targetWidth = targetWidth,
+                targetHeight = targetHeight,
+                projectId = projectId,
+                folder = folder,
+                fileName = "mask_hair_tflite.png",
+                regionId = "hair",
+                label = "Cabelo (TFLite)",
+                category = RegionCategory.HAIR,
+                minCoverage = 0.004f
+            )
+        } finally {
+            runCatching { interpreter.close() }
+        }
+    }
+
+    private fun prepareTfliteInputBuffer(
+        source: Bitmap,
+        width: Int,
+        height: Int,
+        channels: Int,
+        dataType: DataType
+    ): ByteBuffer {
+        val scaled = if (source.width == width && source.height == height) {
+            source
+        } else {
+            Bitmap.createScaledBitmap(source, width, height, true)
+        }
+        val pixels = IntArray(width * height)
+        scaled.getPixels(pixels, 0, width, 0, 0, width, height)
+        if (scaled !== source) scaled.recycle()
+
+        val bytesPerChannel = if (dataType == DataType.UINT8) 1 else 4
+        val buf = ByteBuffer.allocateDirect(width * height * channels * bytesPerChannel)
+        buf.order(ByteOrder.nativeOrder())
+
+        for (px in pixels) {
+            val r = Color.red(px)
+            val g = Color.green(px)
+            val b = Color.blue(px)
+            if (dataType == DataType.UINT8) {
+                buf.put(r.toByte())
+                buf.put(g.toByte())
+                buf.put(b.toByte())
+                if (channels == 4) buf.put(255.toByte())
+            } else {
+                buf.putFloat(r / 255.0f)
+                buf.putFloat(g / 255.0f)
+                buf.putFloat(b / 255.0f)
+                if (channels == 4) buf.putFloat(1.0f)
+            }
+        }
+        buf.rewind()
+        return buf
+    }
+
+    private fun normalizeClassProbabilities(
+        raw: Array<Array<FloatArray>>,
+        width: Int,
+        height: Int,
+        numClasses: Int
+    ): Array<Array<FloatArray>> {
+        val out = Array(height) { Array(width) { FloatArray(numClasses) } }
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val logits = raw[y][x]
+                var sum = 0f
+                var inUnit = true
+                for (c in 0 until numClasses) {
+                    val v = logits[c]
+                    if (v < 0f || v > 1.001f) inUnit = false
+                    sum += v
+                }
+                if (inUnit && sum in 0.95f..1.05f) {
+                    for (c in 0 until numClasses) out[y][x][c] = logits[c].coerceIn(0f, 1f)
+                } else {
+                    var maxLogit = Float.NEGATIVE_INFINITY
+                    for (c in 0 until numClasses) {
+                        if (logits[c] > maxLogit) maxLogit = logits[c]
+                    }
+                    var expSum = 0.0
+                    for (c in 0 until numClasses) {
+                        val e = exp((logits[c] - maxLogit).toDouble())
+                        out[y][x][c] = e.toFloat()
+                        expSum += e
+                    }
+                    val inv = (1.0 / expSum.coerceAtLeast(1e-6)).toFloat()
+                    for (c in 0 until numClasses) {
+                        out[y][x][c] = (out[y][x][c] * inv).coerceIn(0f, 1f)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun buildClassRegionMask(
+        probs: Array<Array<FloatArray>>,
+        classIdx: Int,
+        inW: Int,
+        inH: Int,
+        targetWidth: Int,
+        targetHeight: Int,
+        projectId: String,
+        folder: String,
+        fileName: String,
+        regionId: String,
+        label: String,
+        category: RegionCategory,
+        minCoverage: Float
+    ): RegionMask? {
+        val pixels = IntArray(inW * inH)
+        var fgCount = 0
+        var confSum = 0.0
+
+        for (y in 0 until inH) {
+            val rowOffset = y * inW
+            for (x in 0 until inW) {
+                val p = probs[y][x][classIdx].coerceIn(0f, 1f)
+                val alpha = (p * 255f).roundToInt().coerceIn(0, 255)
+                pixels[rowOffset + x] = Color.argb(alpha, 255, 255, 255)
+                if (p >= 0.45f) {
+                    fgCount++
+                    confSum += p
+                }
+            }
+        }
+
+        val coverage = fgCount / (inW * inH).coerceAtLeast(1).toFloat()
+        if (coverage < minCoverage) return null
+
+        val rawBmp = Bitmap.createBitmap(pixels, inW, inH, Bitmap.Config.ARGB_8888)
+        val scaledBmp = if (inW != targetWidth || inH != targetHeight) {
+            Bitmap.createScaledBitmap(rawBmp, targetWidth, targetHeight, true).also {
+                rawBmp.recycle()
+            }
+        } else {
+            rawBmp
+        }
+
+        val file = saveMaskBitmap(projectId, folder, fileName, scaledBmp)
+        scaledBmp.recycle()
+
+        val confidence = (confSum / fgCount.coerceAtLeast(1)).toFloat().coerceIn(0.5f, 0.99f)
+        return RegionMask(
+            regionId = regionId,
+            label = label,
+            category = category,
+            maskPath = file.absolutePath,
+            width = targetWidth,
+            height = targetHeight,
+            confidence = confidence,
+            coverageFraction = coverage
+        )
     }
 
     private data class PersonBgResult(
@@ -383,25 +784,36 @@ class MlKitSegmentationEngine(
             style = Paint.Style.FILL
         }
 
-        var totalArea = 0f
+        var usedRealContour = false
         faces.forEach { face ->
-            val rect = RectF(face.boundingBox)
-            canvas.drawOval(rect, paint)
-            totalArea += (rect.width().coerceAtLeast(0f) * rect.height().coerceAtLeast(0f))
+            val contourPoints = face.getContour(FaceContour.FACE)?.points
+            if (contourPoints != null && contourPoints.size >= 3) {
+                usedRealContour = true
+                val path = Path()
+                path.moveTo(contourPoints.first().x, contourPoints.first().y)
+                for (i in 1 until contourPoints.size) {
+                    path.lineTo(contourPoints[i].x, contourPoints[i].y)
+                }
+                path.close()
+                canvas.drawPath(path, paint)
+            } else {
+                canvas.drawOval(RectF(face.boundingBox), paint)
+            }
         }
 
+        val alpha = BitmapMaskCodec.extractAlphaArray(faceBitmap)
+        val coverage = MaskOperations.computeCoverageFraction(alpha)
         val faceFile = saveMaskBitmap(projectId, folder, "mask_face.png", faceBitmap)
         faceBitmap.recycle()
 
-        val coverage = (totalArea / (width * height).coerceAtLeast(1)).coerceIn(0f, 1f)
         return RegionMask(
             regionId = "face",
-            label = "Rosto",
+            label = if (usedRealContour) "Rosto (Contorno)" else "Rosto",
             category = RegionCategory.FACE,
             maskPath = faceFile.absolutePath,
             width = width,
             height = height,
-            confidence = 0.90f,
+            confidence = if (usedRealContour) 0.94f else 0.86f,
             coverageFraction = coverage
         )
     }
@@ -461,7 +873,7 @@ class MlKitSegmentationEngine(
         val missingLabels = mutableListOf<String>()
 
         fun hasMask(category: RegionCategory): RegionMask? =
-            masks.firstOrNull { it.category == category && it.coverageFraction >= 0.005f }
+            masks.firstOrNull { it.category == category && it.coverageFraction >= 0.004f }
 
         val wantsFace = listOf("rosto", "face", "olho", "boca", "sorriso", "retrato", "portrait")
             .any { lower.contains(it) }

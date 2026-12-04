@@ -57,6 +57,9 @@ class MnnGenerationAdapter(
     @Volatile
     private var activeModelId: String? = null
 
+    @Volatile
+    private var activeSupportsImg2Img: Boolean = false
+
     override suspend fun inspectCapabilities(): EngineCapabilities = withContext(Dispatchers.IO) {
         val executablePresent = modelStore.isNativeExecutablePresent()
         val tokenizerPresent = modelStore.isTokenizerAssetPresent()
@@ -69,7 +72,7 @@ class MnnGenerationAdapter(
         if (installedModels.isEmpty()) {
             missing += "Nenhum pacote SD 1.5 MNN completo em files/models/sd15/<id>/ (unet.mnn, clip_v2.mnn, vae_decoder.mnn, tokenizer.json, pos_emb.bin, token_emb.bin)"
         } else if (!tokenizerPresent) {
-            missing += "Tokenizador tokenizer.json / tokenizer.mtok ausente"
+            missing += "Tokenizador tokenizer.json ausente"
         }
 
         val missingImg2Img = if (supportsImg2Img) {
@@ -132,7 +135,7 @@ class MnnGenerationAdapter(
         }
 
         if (!modelStore.ensureTokenizerInModelDir(modelId)) {
-            val msg = "Falha ao preparar tokenizer.mtok em ${status.directory.absolutePath}"
+            val msg = "Falha ao preparar tokenizer.json em ${status.directory.absolutePath}"
             _backendState.value = BackendRuntimeState.ERROR
             AppDiagnosticsCenter.reportError(
                 title = "Falha ao preparar tokenizador MNN",
@@ -147,6 +150,11 @@ class MnnGenerationAdapter(
 
         _backendState.value = BackendRuntimeState.STARTING
         if (manageForegroundService) {
+            BackendRuntimeBus.update(
+                BackendRuntimeState.STARTING,
+                modelId,
+                "Iniciando backend MNN para '$modelId'..."
+            )
             ContextCompat.startForegroundService(
                 context,
                 ImageBackendService.createStartIntent(
@@ -159,9 +167,9 @@ class MnnGenerationAdapter(
             )
             val terminal = withTimeoutOrNull(65_000L) {
                 BackendRuntimeBus.status.first {
-                    it.state == BackendRuntimeState.READY ||
+                    (it.state == BackendRuntimeState.READY && it.activeModelId == modelId) ||
                         it.state == BackendRuntimeState.ERROR ||
-                        it.state == BackendRuntimeState.STOPPED
+                        (it.state == BackendRuntimeState.STOPPED && it.activeModelId == null)
                 }
             }
             if (terminal == null || terminal.state != BackendRuntimeState.READY) {
@@ -194,6 +202,7 @@ class MnnGenerationAdapter(
         }
 
         activeModelId = modelId
+        activeSupportsImg2Img = status.vaeEncoderPresent
         _backendState.value = BackendRuntimeState.READY
         val modeNote = if (status.vaeEncoderPresent) {
             "txt2img, img2img e inpaint ativos"
@@ -209,6 +218,7 @@ class MnnGenerationAdapter(
             context.startService(ImageBackendService.createStopIntent(context))
         }
         activeModelId = null
+        activeSupportsImg2Img = false
         _backendState.value = BackendRuntimeState.STOPPED
         BackendRuntimeBus.update(BackendRuntimeState.STOPPED, null, "Modelo descarregado e RAM liberada.")
     }
@@ -258,7 +268,14 @@ class MnnGenerationAdapter(
             }
         }
 
-        if (_backendState.value != BackendRuntimeState.READY && !checkLoopbackHealth()) {
+        val needsReload = if (manageForegroundService) {
+            activeModelId != request.modelId ||
+                (request.mode != GenerationMode.TXT2IMG && !activeSupportsImg2Img) ||
+                (_backendState.value != BackendRuntimeState.READY && !checkLoopbackHealth())
+        } else {
+            _backendState.value != BackendRuntimeState.READY && !checkLoopbackHealth()
+        }
+        if (needsReload) {
             val loadRes = loadModel(request.modelId)
             if (!loadRes.success) {
                 return@withContext GenerationResult(success = false, errorMessage = loadRes.message)
@@ -301,6 +318,9 @@ class MnnGenerationAdapter(
                     coroutineContext.ensureActive()
                     val line = reader.readLine() ?: break
                     when {
+                        line.isBlank() -> {
+                            currentEvent = ""
+                        }
                         line.startsWith("event:") -> {
                             currentEvent = line.substringAfter("event:").trim()
                         }
@@ -337,6 +357,7 @@ class MnnGenerationAdapter(
                                 }
                                 null -> Unit
                             }
+                            currentEvent = ""
                         }
                     }
                 }
@@ -429,35 +450,43 @@ class MnnGenerationAdapter(
 
         val finalBytes = if (
             request.mode == GenerationMode.INPAINT &&
-            !request.inputImagePath.isNullOrBlank() &&
+            (!request.inputImagePath.isNullOrBlank() || request.inputImageBase64.isNotBlank()) &&
             request.maskBase64.isNotBlank()
         ) {
-            runCatching {
-                val origBmp = BitmapFactory.decodeFile(request.inputImagePath)
-                val genBmp = BitmapFactory.decodeByteArray(rawDecodedBytes, 0, rawDecodedBytes.size)
-                val maskBytes = Base64.decode(request.maskBase64, Base64.DEFAULT)
-                val maskBmp = BitmapFactory.decodeByteArray(maskBytes, 0, maskBytes.size)
-                if (origBmp != null && genBmp != null && maskBmp != null) {
-                    val blended = InpaintBlendUtils.blendInpaintResult(
-                        originalBitmap = origBmp,
-                        cropRect = Rect(0, 0, origBmp.width, origBmp.height),
-                        maskBitmap = maskBmp,
-                        resultBitmap = genBmp
-                    )
+            val maxDecodeEdge = maxOf(request.width, request.height, 1024)
+            val origFile = request.inputImagePath?.takeIf { it.isNotBlank() }?.let { File(it) }
+            val origBmp = if (origFile != null && origFile.isFile) {
+                GenerationRequestMapper.decodeOrientedBitmap(origFile, maxEdge = maxDecodeEdge)
+            } else {
+                val baseBytes = Base64.decode(request.inputImageBase64, Base64.DEFAULT)
+                BitmapFactory.decodeByteArray(baseBytes, 0, baseBytes.size)
+                    ?: throw IllegalStateException("Não foi possível decodificar imagem base para composição de inpaint.")
+            }
+            val genBmp = BitmapFactory.decodeByteArray(rawDecodedBytes, 0, rawDecodedBytes.size)
+            val maskBytes = Base64.decode(request.maskBase64, Base64.DEFAULT)
+            val maskBmp = BitmapFactory.decodeByteArray(maskBytes, 0, maskBytes.size)
+            try {
+                require(genBmp != null && maskBmp != null) {
+                    "Não foi possível decodificar imagem gerada ou máscara para composição final de inpaint."
+                }
+                val blended = InpaintBlendUtils.blendInpaintResult(
+                    originalBitmap = origBmp,
+                    cropRect = Rect(0, 0, origBmp.width, origBmp.height),
+                    maskBitmap = maskBmp,
+                    resultBitmap = genBmp
+                )
+                try {
                     val baos = ByteArrayOutputStream()
                     blended.compress(Bitmap.CompressFormat.PNG, 100, baos)
-                    blended.recycle()
-                    origBmp.recycle()
-                    genBmp.recycle()
-                    maskBmp.recycle()
                     baos.toByteArray()
-                } else {
-                    origBmp?.recycle()
-                    genBmp?.recycle()
-                    maskBmp?.recycle()
-                    rawDecodedBytes
+                } finally {
+                    blended.recycle()
                 }
-            }.getOrDefault(rawDecodedBytes)
+            } finally {
+                origBmp.recycle()
+                genBmp?.recycle()
+                maskBmp?.recycle()
+            }
         } else {
             rawDecodedBytes
         }

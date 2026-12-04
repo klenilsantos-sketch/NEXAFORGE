@@ -30,13 +30,21 @@ class AiPipelineCoordinator(
         mode: GenerationMode
     ) {
         if (selection != null) {
-            require(selection.approved) {
-                "A seleção precisa ser aprovada antes da geração."
+            val errors = selection.verifySafeApproval(
+                requireFilesOnDisk = selection.masks.isNotEmpty()
+            )
+            require(errors.isEmpty()) {
+                "Aprovação manual inválida ou ausente: ${errors.joinToString("; ")}"
             }
         }
         if (mode == GenerationMode.INPAINT) {
             require(selection != null && selection.approved) {
-                "O modo inpaint exige uma seleção aprovada pelo usuário."
+                "O modo inpaint exige uma seleção aprovada manualmente pelo usuário."
+            }
+            if (selection.masks.isNotEmpty()) {
+                require(selection.masks.any { !it.locked && it.editable }) {
+                    "O modo inpaint exige ao menos uma região desbloqueada e editável."
+                }
             }
         }
     }

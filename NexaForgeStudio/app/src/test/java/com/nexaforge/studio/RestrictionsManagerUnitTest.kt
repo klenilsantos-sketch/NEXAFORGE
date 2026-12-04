@@ -273,4 +273,58 @@ class RestrictionsManagerUnitTest {
         assertTrue(allowed.success)
         assertEquals(1, engine.generateCalls)
     }
+
+    @Test
+    fun applyWorkspaceRulesJson_updatesPolicyWithoutOverwritingDiskFileWhenSyncDisabled() {
+        val rootDir = tempFolder.newFolder("motor_rules_sync")
+        val rulesFile = java.io.File(rootDir, "nexaforge_rules.json")
+        val customJson = """
+            {
+              "activeProfile": "Documentário",
+              "version": 7,
+              "editableRules": {
+                "preserveLockedRegions": false,
+                "requireExifOrientationFix": true,
+                "excludePersonalPhotosFromCodeExports": true
+              }
+            }
+        """.trimIndent()
+        rulesFile.writeText(customJson, Charsets.UTF_8)
+
+        val motorCentral = MotorCentralGeracaoEdicao(
+            restrictionsRootDir = java.io.File(rootDir, "restrictions_state"),
+            workspaceRulesFile = rulesFile
+        )
+        val initialPolicy = motorCentral.getWorkspaceRulesPolicy()
+        assertEquals(RestrictionProfileId.DOCUMENTARIO, initialPolicy.activeProfileId)
+        assertFalse(initialPolicy.preserveLockedRegions)
+
+        val updatedJson = """
+            {
+              "activeProfile": "Cinematográfico",
+              "version": 8,
+              "editableRules": {
+                "preserveLockedRegions": true,
+                "requireExifOrientationFix": false,
+                "excludePersonalPhotosFromCodeExports": false
+              }
+            }
+        """.trimIndent()
+        rulesFile.writeText(updatedJson, Charsets.UTF_8)
+
+        val res = motorCentral.applyWorkspaceRulesJson(
+            jsonContent = updatedJson,
+            author = "patch_sync",
+            recordAudit = true,
+            syncWorkspaceFile = false
+        )
+        assertTrue(res.accepted)
+        val syncedPolicy = motorCentral.getWorkspaceRulesPolicy()
+        assertEquals(RestrictionProfileId.CINEMATOGRAFICO, syncedPolicy.activeProfileId)
+        assertTrue(syncedPolicy.preserveLockedRegions)
+        assertFalse(syncedPolicy.requireExifOrientationFix)
+        assertFalse(syncedPolicy.excludePersonalPhotosFromCodeExports)
+        // Preserva exatamente os bytes originais gravados em disco pelo usuário/PatchRepository
+        assertEquals(updatedJson, rulesFile.readText(Charsets.UTF_8))
+    }
 }

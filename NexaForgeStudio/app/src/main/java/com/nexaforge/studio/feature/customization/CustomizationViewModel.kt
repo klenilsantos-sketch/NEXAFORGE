@@ -11,6 +11,8 @@ import com.nexaforge.studio.customization.DiffStats
 import com.nexaforge.studio.customization.PatchBackupRecord
 import com.nexaforge.studio.customization.PatchRepository
 import com.nexaforge.studio.customization.PatchVersionRecord
+import com.nexaforge.studio.customization.RestrictionsAccessGuard
+import com.nexaforge.studio.customization.RestrictionsAccessState
 import com.nexaforge.studio.customization.SourceModule
 import com.nexaforge.studio.customization.ValidationReport
 import com.nexaforge.studio.customization.WorkspaceFileSnapshot
@@ -27,6 +29,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 data class CustomizationUiState(
     val selectedModule: SourceModule = SourceModule.MOTOR,
@@ -35,6 +38,7 @@ data class CustomizationUiState(
     val selectedSnapshot: WorkspaceFileSnapshot? = null,
     val editorContent: String = "",
     val canUndoEditor: Boolean = false,
+    val canRedoEditor: Boolean = false,
     val authorInput: String = "usuario_local",
     val reasonInput: String = "",
     val diffStats: DiffStats? = null,
@@ -42,25 +46,38 @@ data class CustomizationUiState(
     val validationReport: ValidationReport? = null,
     val versionHistory: List<PatchVersionRecord> = emptyList(),
     val backups: List<PatchBackupRecord> = emptyList(),
+    val deletedBackups: List<PatchBackupRecord> = emptyList(),
     val exportedPatchJson: String? = null,
     val excludePersonalPhotosFromExports: Boolean = true,
     val restrictionsSnapshot: RestrictionsSnapshot? = null,
+    val restrictionsAccessState: RestrictionsAccessState = RestrictionsAccessState(),
+    val centralRestrictionsPath: String = "app/src/main/java/com/nexaforge/studio/engine/core/MotorCentralGeracaoEdicao.kt",
     val isBusy: Boolean = false,
     val statusMessage: String? = null
 ) {
     val hasUnsavedDraftEdits: Boolean
         get() = selectedSnapshot != null && editorContent != selectedSnapshot.draftContent
+
+    val isSelectedFileLockedByRestrictionsGuard: Boolean
+        get() = RestrictionsAccessGuard.isCentralRestrictionsFile(selectedSnapshot?.entry?.relativePath) &&
+            !restrictionsAccessState.isEditUnlocked
 }
 
 class CustomizationViewModel(
     private val patchRepository: PatchRepository,
     private val projectRepository: ProjectRepository,
-    private val motorCentral: MotorCentralGeracaoEdicao
+    private val motorCentral: MotorCentralGeracaoEdicao,
+    private val restrictionsAccessGuard: RestrictionsAccessGuard = RestrictionsAccessGuard(
+        historyFile = File(patchRepository.getWorkspaceRoot(), "restrictions_access_log.json")
+    )
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(CustomizationUiState())
+    private val _uiState = MutableStateFlow(
+        CustomizationUiState(restrictionsAccessState = restrictionsAccessGuard.getState())
+    )
     val uiState: StateFlow<CustomizationUiState> = _uiState.asStateFlow()
     private val editorUndoStack = ArrayDeque<String>()
+    private val editorRedoStack = ArrayDeque<String>()
 
     init {
         viewModelScope.launch {
@@ -104,35 +121,115 @@ class CustomizationViewModel(
     }
 
     fun updateEditorContent(newContent: String) {
+        val selectedPath = _uiState.value.selectedSnapshot?.entry?.relativePath
+        if (RestrictionsAccessGuard.isCentralRestrictionsFile(selectedPath) && !restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Edição do código central de restrições ($selectedPath)")
+            return
+        }
         val current = _uiState.value.editorContent
         if (newContent == current) return
         if (editorUndoStack.lastOrNull() != current) {
             if (editorUndoStack.size >= 25) editorUndoStack.removeFirst()
             editorUndoStack.addLast(current)
         }
+        editorRedoStack.clear()
         applyEditorContentInternal(newContent, statusNotice = null)
     }
 
     fun clearEditorContent() {
+        val selectedPath = _uiState.value.selectedSnapshot?.entry?.relativePath
+        if (RestrictionsAccessGuard.isCentralRestrictionsFile(selectedPath) && !restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Limpar código central de restrições ($selectedPath)")
+            return
+        }
         val current = _uiState.value.editorContent
         if (current.isEmpty()) return
         if (editorUndoStack.size >= 25) editorUndoStack.removeFirst()
         editorUndoStack.addLast(current)
+        editorRedoStack.clear()
         applyEditorContentInternal("", statusNotice = "Conteúdo do editor limpo (use 'Desfazer' para restaurar).")
     }
 
     fun pasteEditorContent(pasted: String) {
+        val selectedPath = _uiState.value.selectedSnapshot?.entry?.relativePath
+        if (RestrictionsAccessGuard.isCentralRestrictionsFile(selectedPath) && !restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Colar trecho no código central de restrições ($selectedPath)")
+            return
+        }
         val current = _uiState.value.editorContent
         if (pasted == current) return
         if (editorUndoStack.size >= 25) editorUndoStack.removeFirst()
         editorUndoStack.addLast(current)
+        editorRedoStack.clear()
         applyEditorContentInternal(pasted, statusNotice = "Conteúdo colado no editor.")
     }
 
     fun undoEditorEdit() {
+        val selectedPath = _uiState.value.selectedSnapshot?.entry?.relativePath
+        if (RestrictionsAccessGuard.isCentralRestrictionsFile(selectedPath) && !restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Desfazer alteração nas restrições ($selectedPath)")
+            return
+        }
         if (editorUndoStack.isEmpty()) return
+        val current = _uiState.value.editorContent
+        if (editorRedoStack.size >= 25) editorRedoStack.removeFirst()
+        editorRedoStack.addLast(current)
         val previous = editorUndoStack.removeLast()
         applyEditorContentInternal(previous, statusNotice = "Alteração no editor desfeita.")
+    }
+
+    fun redoEditorEdit() {
+        val selectedPath = _uiState.value.selectedSnapshot?.entry?.relativePath
+        if (RestrictionsAccessGuard.isCentralRestrictionsFile(selectedPath) && !restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Refazer alteração nas restrições ($selectedPath)")
+            return
+        }
+        if (editorRedoStack.isEmpty()) return
+        val current = _uiState.value.editorContent
+        if (editorUndoStack.size >= 25) editorUndoStack.removeFirst()
+        editorUndoStack.addLast(current)
+        val next = editorRedoStack.removeLast()
+        applyEditorContentInternal(next, statusNotice = "Alteração no editor refeita.")
+    }
+
+    fun searchAndReplaceInEditor(
+        searchQuery: String,
+        replacement: String,
+        replaceAll: Boolean = true,
+        ignoreCase: Boolean = false
+    ) {
+        val selectedPath = _uiState.value.selectedSnapshot?.entry?.relativePath
+        if (RestrictionsAccessGuard.isCentralRestrictionsFile(selectedPath) && !restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Pesquisar e substituir no código de restrições")
+            return
+        }
+        if (searchQuery.isEmpty()) {
+            _uiState.update { it.copy(statusMessage = "Informe o trecho a pesquisar antes de substituir.") }
+            return
+        }
+        val current = _uiState.value.editorContent
+        val index = current.indexOf(searchQuery, ignoreCase = ignoreCase)
+        if (index < 0) {
+            _uiState.update { it.copy(statusMessage = "Trecho \"$searchQuery\" não encontrado no código atual.") }
+            return
+        }
+        val updated = if (replaceAll) {
+            current.replace(searchQuery, replacement, ignoreCase = ignoreCase)
+        } else {
+            current.replaceRange(index, index + searchQuery.length, replacement)
+        }
+        if (updated == current) return
+        if (editorUndoStack.size >= 25) editorUndoStack.removeFirst()
+        editorUndoStack.addLast(current)
+        editorRedoStack.clear()
+        applyEditorContentInternal(
+            updated,
+            statusNotice = if (replaceAll) {
+                "Substituições aplicadas para \"$searchQuery\"."
+            } else {
+                "Primeira ocorrência de \"$searchQuery\" substituída."
+            }
+        )
     }
 
     private fun applyEditorContentInternal(newContent: String, statusNotice: String?) {
@@ -146,6 +243,7 @@ class CustomizationViewModel(
             state.copy(
                 editorContent = newContent,
                 canUndoEditor = editorUndoStack.isNotEmpty(),
+                canRedoEditor = editorRedoStack.isNotEmpty(),
                 diffStats = diff,
                 validationReport = null,
                 statusMessage = statusNotice ?: state.statusMessage
@@ -181,6 +279,10 @@ class CustomizationViewModel(
     fun saveDraftOnly() {
         val current = _uiState.value
         val path = current.selectedSnapshot?.entry?.relativePath ?: return
+        if (RestrictionsAccessGuard.isCentralRestrictionsFile(path) && !restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Salvar rascunho de restrições ($path)")
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
             val updated = withContext(Dispatchers.IO) {
@@ -197,9 +299,37 @@ class CustomizationViewModel(
         }
     }
 
+    fun createManualBackupForSelected() {
+        val current = _uiState.value
+        val path = current.selectedSnapshot?.entry?.relativePath ?: return
+        if (RestrictionsAccessGuard.isCentralRestrictionsFile(path) && !restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Criar backup do código de restrições ($path)")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            val backup = withContext(Dispatchers.IO) {
+                patchRepository.createManualBackup(
+                    relativePath = path,
+                    content = current.editorContent,
+                    author = current.authorInput,
+                    reason = current.reasonInput.ifBlank { "Backup manual no editor" }
+                )
+            }
+            loadFileIntoEditor(
+                relativePath = path,
+                statusNotice = "Backup manual criado com SHA-256 (${backup.backupId})."
+            )
+        }
+    }
+
     fun validateCurrentDraft() {
         val current = _uiState.value
         val path = current.selectedSnapshot?.entry?.relativePath ?: return
+        if (RestrictionsAccessGuard.isCentralRestrictionsFile(path) && !restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Validar código de restrições ($path)")
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
             val savedSnapshot = withContext(Dispatchers.IO) {
@@ -240,6 +370,10 @@ class CustomizationViewModel(
     fun applyCurrentWithBackup() {
         val current = _uiState.value
         val path = current.selectedSnapshot?.entry?.relativePath ?: return
+        if (RestrictionsAccessGuard.isCentralRestrictionsFile(path) && !restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Aplicar alterações no código de restrições ($path)")
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
             val result = withContext(Dispatchers.IO) {
@@ -250,7 +384,11 @@ class CustomizationViewModel(
                     reason = current.reasonInput
                 )
             }
-            if (!result.accepted) {
+            var finalNotice = result.message
+            if (result.accepted && path == "rules/nexaforge_rules.json") {
+                val syncNotice = syncWorkspaceRulesToMotorCentral(current.editorContent, current.authorInput)
+                if (syncNotice != null) finalNotice = "${result.message} $syncNotice"
+            } else if (!result.accepted) {
                 AppDiagnosticsCenter.reportRuleBlock(
                     title = "Aplicação de alteração bloqueada em '$path'",
                     whereHappened = "CustomizationViewModel.applyCurrentWithBackup -> PatchRepository.applyChange",
@@ -261,7 +399,7 @@ class CustomizationViewModel(
             }
             loadFileIntoEditor(
                 relativePath = path,
-                statusNotice = result.message,
+                statusNotice = finalNotice,
                 validationOverride = result.validationReport
             )
         }
@@ -331,6 +469,10 @@ class CustomizationViewModel(
     fun deleteSelectedIfSafe() {
         val current = _uiState.value
         val path = current.selectedSnapshot?.entry?.relativePath ?: return
+        if (RestrictionsAccessGuard.isCentralRestrictionsFile(path) && !restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Excluir item de restrições ($path)")
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
             val (deleted, msg) = withContext(Dispatchers.IO) {
@@ -353,6 +495,11 @@ class CustomizationViewModel(
 
     fun rollbackBackup(backupId: String) {
         val current = _uiState.value
+        val currentPath = current.selectedSnapshot?.entry?.relativePath
+        if (RestrictionsAccessGuard.isCentralRestrictionsFile(currentPath) && !restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Restaurar backup de restrições ($currentPath)")
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
             val res = withContext(Dispatchers.IO) {
@@ -361,7 +508,20 @@ class CustomizationViewModel(
             res.onSuccess { applyRes ->
                 val targetPath = applyRes.versionRecord?.relativePath ?: current.selectedSnapshot?.entry?.relativePath
                 if (targetPath != null) {
-                    loadFileIntoEditor(targetPath, statusNotice = "Rollback concluído: ${applyRes.message}")
+                    val restoredEntry = withContext(Dispatchers.IO) { patchRepository.findEntry(targetPath) }
+                    if (restoredEntry != null) {
+                        val entries = withContext(Dispatchers.IO) { patchRepository.listCatalogFiles(restoredEntry.module) }
+                        _uiState.update { it.copy(selectedModule = restoredEntry.module, catalogEntries = entries) }
+                    }
+                    var notice = "Rollback concluído: ${applyRes.message}"
+                    if (applyRes.accepted && targetPath == "rules/nexaforge_rules.json") {
+                        val restoredText = withContext(Dispatchers.IO) {
+                            patchRepository.loadSnapshot(targetPath).activeContent
+                        }
+                        val syncNotice = syncWorkspaceRulesToMotorCentral(restoredText, current.authorInput)
+                        if (syncNotice != null) notice = "$notice $syncNotice"
+                    }
+                    loadFileIntoEditor(targetPath, statusNotice = notice)
                 } else {
                     _uiState.update { it.copy(isBusy = false, statusMessage = applyRes.message) }
                 }
@@ -383,13 +543,25 @@ class CustomizationViewModel(
     fun rollbackSelectedToBaseline() {
         val current = _uiState.value
         val path = current.selectedSnapshot?.entry?.relativePath ?: return
+        if (RestrictionsAccessGuard.isCentralRestrictionsFile(path) && !restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Restaurar baseline de restrições ($path)")
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
             val res = withContext(Dispatchers.IO) {
                 runCatching { patchRepository.rollbackToBaseline(path, current.authorInput) }
             }
             res.onSuccess { applyRes ->
-                loadFileIntoEditor(path, statusNotice = "Baseline restaurado: ${applyRes.message}")
+                var notice = "Baseline restaurado: ${applyRes.message}"
+                if (applyRes.accepted && path == "rules/nexaforge_rules.json") {
+                    val baselineText = withContext(Dispatchers.IO) {
+                        patchRepository.loadSnapshot(path).activeContent
+                    }
+                    val syncNotice = syncWorkspaceRulesToMotorCentral(baselineText, current.authorInput)
+                    if (syncNotice != null) notice = "$notice $syncNotice"
+                }
+                loadFileIntoEditor(path, statusNotice = notice)
             }.onFailure { err ->
                 val msg = err.message ?: "Falha ao restaurar baseline."
                 AppDiagnosticsCenter.reportError(
@@ -457,11 +629,19 @@ class CustomizationViewModel(
                 )
             }
             if (res.success && res.targetPath != null) {
+                var notice = res.message
+                if (res.targetPath == "rules/nexaforge_rules.json") {
+                    val importedText = withContext(Dispatchers.IO) {
+                        patchRepository.loadSnapshot(res.targetPath).activeContent
+                    }
+                    val syncNotice = syncWorkspaceRulesToMotorCentral(importedText, current.authorInput)
+                    if (syncNotice != null) notice = "$notice $syncNotice"
+                }
                 val entry = withContext(Dispatchers.IO) { patchRepository.findEntry(res.targetPath) }
                 if (entry != null) {
                     val entries = withContext(Dispatchers.IO) { patchRepository.listCatalogFiles(entry.module) }
                     _uiState.update { it.copy(selectedModule = entry.module, catalogEntries = entries) }
-                    loadFileIntoEditor(entry.relativePath, statusNotice = res.message)
+                    loadFileIntoEditor(entry.relativePath, statusNotice = notice)
                     return@launch
                 }
             }
@@ -482,11 +662,11 @@ class CustomizationViewModel(
         module: SourceModule,
         statusNotice: String? = null
     ) {
-        val entries = withContext(Dispatchers.IO) {
-            patchRepository.listCatalogFiles(module)
+        val (entries, deletedBackups) = withContext(Dispatchers.IO) {
+            patchRepository.listCatalogFiles(module) to patchRepository.getDeletedCustomBackups()
         }
         val firstPath = entries.firstOrNull()?.relativePath
-        _uiState.update { it.copy(selectedModule = module, catalogEntries = entries) }
+        _uiState.update { it.copy(selectedModule = module, catalogEntries = entries, deletedBackups = deletedBackups) }
         if (firstPath != null) {
             loadFileIntoEditor(firstPath, statusNotice = statusNotice)
         } else {
@@ -495,6 +675,7 @@ class CustomizationViewModel(
                     isBusy = false,
                     selectedSnapshot = null,
                     editorContent = "",
+                    deletedBackups = deletedBackups,
                     statusMessage = statusNotice ?: "Nenhum arquivo neste módulo."
                 )
             }
@@ -510,10 +691,19 @@ class CustomizationViewModel(
             val snap = patchRepository.loadSnapshot(relativePath)
             val history = patchRepository.getVersionHistory(relativePath)
             val backups = patchRepository.getBackups(relativePath)
-            Triple(snap, history, backups)
+            val deleted = patchRepository.getDeletedCustomBackups()
+            listOf(snap, history, backups, deleted)
         }
-        val snap = bundle.first
+        @Suppress("UNCHECKED_CAST")
+        val snap = bundle[0] as WorkspaceFileSnapshot
+        @Suppress("UNCHECKED_CAST")
+        val history = bundle[1] as List<PatchVersionRecord>
+        @Suppress("UNCHECKED_CAST")
+        val backups = bundle[2] as List<PatchBackupRecord>
+        @Suppress("UNCHECKED_CAST")
+        val deleted = bundle[3] as List<PatchBackupRecord>
         editorUndoStack.clear()
+        editorRedoStack.clear()
         val diff = if (_uiState.value.showDiff) {
             CodeChangeValidator.buildUnifiedDiff(snap.activeContent, snap.draftContent)
         } else {
@@ -525,16 +715,129 @@ class CustomizationViewModel(
                 selectedSnapshot = snap,
                 editorContent = snap.draftContent,
                 canUndoEditor = false,
+                canRedoEditor = false,
                 diffStats = diff,
                 validationReport = validationOverride,
-                versionHistory = bundle.second,
-                backups = bundle.third,
+                versionHistory = history,
+                backups = backups,
+                deletedBackups = deleted,
+                centralRestrictionsPath = if (RestrictionsAccessGuard.isCentralRestrictionsFile(snap.entry.relativePath)) {
+                    snap.entry.relativePath
+                } else {
+                    it.centralRestrictionsPath
+                },
                 statusMessage = statusNotice
             )
         }
     }
 
+    private suspend fun syncWorkspaceRulesToMotorCentral(
+        jsonContent: String,
+        author: String
+    ): String? {
+        val (mutation, snapshot, policy) = withContext(Dispatchers.IO) {
+            val mut = motorCentral.applyWorkspaceRulesJson(
+                jsonContent = jsonContent,
+                author = author,
+                recordAudit = true,
+                syncWorkspaceFile = false
+            )
+            Triple(mut, motorCentral.getSnapshot(), motorCentral.getWorkspaceRulesPolicy())
+        }
+        if (mutation.accepted) {
+            runCatching {
+                projectRepository.setExcludePersonalPhotosFromCodeExports(policy.excludePersonalPhotosFromCodeExports)
+            }
+            _uiState.update {
+                it.copy(
+                    restrictionsSnapshot = snapshot,
+                    excludePersonalPhotosFromExports = policy.excludePersonalPhotosFromCodeExports
+                )
+            }
+            return "Sincronizado no Motor Central (${snapshot.activeProfileId.displayName})."
+        }
+        return mutation.message
+    }
+
+    private suspend fun refreshRulesEditorIfSelected(statusNotice: String) {
+        if (_uiState.value.selectedSnapshot?.entry?.relativePath == "rules/nexaforge_rules.json") {
+            loadFileIntoEditor("rules/nexaforge_rules.json", statusNotice = statusNotice)
+        }
+    }
+
+    fun selectCentralRestrictionsFile(relativePath: String) {
+        if (!RestrictionsAccessGuard.isCentralRestrictionsFile(relativePath)) return
+        _uiState.update { it.copy(centralRestrictionsPath = relativePath) }
+        viewModelScope.launch {
+            loadFileIntoEditor(relativePath, statusNotice = null)
+        }
+    }
+
+    fun requestRestrictionsEditAccess(targetDescription: String = "Código central das restrições") {
+        val next = restrictionsAccessGuard.beginEditAuthorization(targetDescription)
+        _uiState.update { it.copy(restrictionsAccessState = next) }
+    }
+
+    fun cancelRestrictionsConfirmation() {
+        val next = restrictionsAccessGuard.cancelConfirmation()
+        _uiState.update {
+            it.copy(
+                restrictionsAccessState = next,
+                statusMessage = "Edição das restrições cancelada."
+            )
+        }
+    }
+
+    fun proceedRestrictionsToAuthentication() {
+        val next = restrictionsAccessGuard.proceedToAuthentication()
+        _uiState.update { it.copy(restrictionsAccessState = next) }
+    }
+
+    fun cancelRestrictionsAuthentication() {
+        val next = restrictionsAccessGuard.cancelAuthentication()
+        _uiState.update {
+            it.copy(
+                restrictionsAccessState = next,
+                statusMessage = "Autenticação local cancelada; painel mantido em somente leitura."
+            )
+        }
+    }
+
+    fun authenticateRestrictionsAccess(username: String, password: String): Boolean {
+        val granted = restrictionsAccessGuard.authenticate(username, password)
+        val next = restrictionsAccessGuard.getState()
+        _uiState.update {
+            it.copy(
+                restrictionsAccessState = next,
+                statusMessage = if (granted) {
+                    "Acesso autorizado localmente. Editor completo do código central de restrições liberado."
+                } else {
+                    next.errorMessage
+                }
+            )
+        }
+        return granted
+    }
+
+    fun lockRestrictionsEditSession(reason: String = "Sessão de edição de restrições encerrada.") {
+        val next = restrictionsAccessGuard.lockSession(reason)
+        _uiState.update {
+            it.copy(
+                restrictionsAccessState = next,
+                statusMessage = if (reason.isNotBlank() && next.attemptHistory.firstOrNull()?.detail == reason) {
+                    reason
+                } else {
+                    it.statusMessage
+                }
+            )
+        }
+    }
+
     fun switchRestrictionProfile(profileId: RestrictionProfileId) {
+        if (!restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Alterar perfil de restrições (${profileId.displayName})")
+            return
+        }
         val author = _uiState.value.authorInput
         viewModelScope.launch {
             val (res, snapshot) = withContext(Dispatchers.IO) {
@@ -547,6 +850,7 @@ class CustomizationViewModel(
                     statusMessage = res.message
                 )
             }
+            if (res.accepted) refreshRulesEditorIfSelected(res.message)
         }
     }
 
@@ -557,6 +861,10 @@ class CustomizationViewModel(
         termsCsv: String,
         maxNumericText: String
     ) {
+        if (!restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Modificar regra '$ruleId'")
+            return
+        }
         val author = _uiState.value.authorInput
         val parsedTerms = termsCsv.split(',').map { it.trim() }.filter { it.isNotBlank() }
         val parsedNumeric = maxNumericText.trim().takeIf { it.isNotEmpty() }?.replace(',', '.')?.toFloatOrNull()
@@ -588,6 +896,7 @@ class CustomizationViewModel(
                     statusMessage = res.message
                 )
             }
+            if (res.accepted) refreshRulesEditorIfSelected(res.message)
         }
     }
 
@@ -598,6 +907,10 @@ class CustomizationViewModel(
         scope: RuleScope,
         termsCsv: String
     ) {
+        if (!restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Adicionar regra personalizada '$title'")
+            return
+        }
         val author = _uiState.value.authorInput
         val parsedTerms = termsCsv.split(',').map { it.trim() }.filter { it.isNotBlank() }
         viewModelScope.launch {
@@ -627,6 +940,7 @@ class CustomizationViewModel(
                     statusMessage = res.message
                 )
             }
+            if (res.accepted) refreshRulesEditorIfSelected(res.message)
         }
     }
 
@@ -634,6 +948,10 @@ class CustomizationViewModel(
         profileId: RestrictionProfileId,
         ruleId: String
     ) {
+        if (!restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Excluir regra '$ruleId'")
+            return
+        }
         val author = _uiState.value.authorInput
         viewModelScope.launch {
             val (res, snapshot) = withContext(Dispatchers.IO) {
@@ -660,10 +978,15 @@ class CustomizationViewModel(
                     statusMessage = res.message
                 )
             }
+            if (res.accepted) refreshRulesEditorIfSelected(res.message)
         }
     }
 
     fun resetRestrictionProfile(profileId: RestrictionProfileId) {
+        if (!restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Restaurar padrão do perfil ${profileId.displayName}")
+            return
+        }
         val author = _uiState.value.authorInput
         viewModelScope.launch {
             val (res, snapshot) = withContext(Dispatchers.IO) {
@@ -676,20 +999,25 @@ class CustomizationViewModel(
                     statusMessage = res.message
                 )
             }
+            if (res.accepted) refreshRulesEditorIfSelected(res.message)
         }
     }
 
     class Factory(
         private val patchRepository: PatchRepository,
         private val projectRepository: ProjectRepository,
-        private val motorCentral: MotorCentralGeracaoEdicao
+        private val motorCentral: MotorCentralGeracaoEdicao,
+        private val restrictionsAccessGuard: RestrictionsAccessGuard? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             return CustomizationViewModel(
                 patchRepository = patchRepository,
                 projectRepository = projectRepository,
-                motorCentral = motorCentral
+                motorCentral = motorCentral,
+                restrictionsAccessGuard = restrictionsAccessGuard ?: RestrictionsAccessGuard(
+                    historyFile = File(patchRepository.getWorkspaceRoot(), "restrictions_access_log.json")
+                )
             ) as T
         }
     }

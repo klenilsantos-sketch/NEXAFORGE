@@ -106,6 +106,8 @@ class PatchRepository(
         backupsDir.mkdirs()
     }
 
+    fun getWorkspaceRoot(): File = workspaceRoot
+
     fun listCatalogFiles(moduleFilter: SourceModule? = null): List<CatalogFileEntry> {
         val merged = SourceCatalog.builtInEntries + loadCustomCatalogEntries()
         return if (moduleFilter == null) {
@@ -179,6 +181,28 @@ class PatchRepository(
         draftFile.parentFile?.mkdirs()
         draftFile.writeText(newContent, Charsets.UTF_8)
         return loadSnapshot(entry.relativePath)
+    }
+
+    fun createManualBackup(
+        relativePath: String,
+        content: String,
+        author: String,
+        reason: String
+    ): PatchBackupRecord {
+        val entry = findEntry(relativePath)
+            ?: throw IllegalArgumentException("Arquivo não encontrado no catálogo: $relativePath")
+        val cleanAuthor = author.trim().ifBlank { "usuario_local" }
+        val cleanReason = reason.trim().ifBlank { "Backup manual solicitado pelo usuário" }
+        val draftFile = SourceCatalog.resolveSafeWorkspaceFile(draftsDir, entry.relativePath)
+        draftFile.parentFile?.mkdirs()
+        draftFile.writeText(content, Charsets.UTF_8)
+        return createAutomaticBackup(
+            entry = entry,
+            previousContent = content,
+            author = cleanAuthor,
+            reason = cleanReason,
+            origin = "manual"
+        )
     }
 
     fun validateDraft(
@@ -388,6 +412,33 @@ class PatchRepository(
         val restoredSha = sha256Hex(restoredContent)
         if (restoredSha != targetBackup.previousSha256) {
             throw IllegalStateException("Integridade do backup comprometida (SHA-256 divergente).")
+        }
+
+        if (findEntry(targetBackup.relativePath) == null) {
+            val normalized = SourceCatalog.validateCreationPath(targetBackup.relativePath)
+            val language = SourceCatalog.inferLanguage(normalized)
+            val module = SourceCatalog.inferModule(normalized, language)
+            val reloadNature = if (language == SourceLanguage.KOTLIN || language == SourceLanguage.CPP) {
+                ReloadNature.REQUIRES_APK_REBUILD
+            } else {
+                ReloadNature.HOT_EDITABLE_ASSET
+            }
+            val restoredEntry = CatalogFileEntry(
+                relativePath = normalized,
+                displayName = normalized.substringAfterLast('/'),
+                module = module,
+                language = language,
+                purpose = "Arquivo restaurado via backup ${targetBackup.backupId}",
+                reloadNature = reloadNature,
+                dependencies = emptyList(),
+                callers = emptyList(),
+                isProtectedCore = false,
+                defaultContent = restoredContent,
+                isUserCreated = true
+            )
+            val currentCustom = loadCustomCatalogEntries().toMutableList()
+            currentCustom.add(restoredEntry)
+            saveCustomCatalogEntries(currentCustom)
         }
 
         return applyChange(
@@ -624,6 +675,12 @@ class PatchRepository(
             }
         }
         return list.sortedByDescending { it.createdAtMillis }
+    }
+
+    fun getDeletedCustomBackups(): List<PatchBackupRecord> {
+        return getBackups()
+            .filter { it.origin == "exclusao_segura" && findEntry(it.relativePath) == null }
+            .distinctBy { it.relativePath }
     }
 
     fun sha256Hex(content: String): String {

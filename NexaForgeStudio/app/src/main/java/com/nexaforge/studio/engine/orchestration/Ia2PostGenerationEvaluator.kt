@@ -67,6 +67,8 @@ class Ia2PostGenerationEvaluator(
         baseRequest: GenerationRequest,
         secondPassModelId: String,
         maskAlpha: IntArray?,
+        maskWidth: Int = baseRequest.width,
+        maskHeight: Int = baseRequest.height,
         editContextNote: String = "",
         denoiseStrength: Float = (baseRequest.denoiseStrength * 0.68f).coerceIn(0.25f, 0.72f),
         forceSecondPass: Boolean = false,
@@ -81,14 +83,26 @@ class Ia2PostGenerationEvaluator(
             ?: throw IllegalStateException("Falha ao decodificar saída da 1ª IA para avaliação.")
         val origBmp = originalImagePath
             ?.takeIf { it.isNotBlank() && File(it).isFile }
-            ?.let { BitmapFactory.decodeFile(it) }
+            ?.let { origPath ->
+                val origFile = File(origPath)
+                runCatching {
+                    GenerationRequestMapper.decodeOrientedBitmap(
+                        origFile,
+                        maxOf(firstBmp.width, firstBmp.height) * 2
+                    )
+                }.getOrElse {
+                    BitmapFactory.decodeFile(origFile.absolutePath)
+                }
+            }
 
         val firstMetrics = measureImageQualityMetrics(firstBmp)
         val baselineComparison = if (origBmp != null) {
             GenerationRequestMapper.compareBitmapsByMask(
                 original = origBmp,
                 generated = firstBmp,
-                maskAlpha = maskAlpha
+                maskAlpha = maskAlpha,
+                maskWidth = maskWidth,
+                maskHeight = maskHeight
             )
         } else {
             null
@@ -174,7 +188,9 @@ class Ia2PostGenerationEvaluator(
             GenerationRequestMapper.compareBitmapsByMask(
                 original = firstReload,
                 generated = secondBmp,
-                maskAlpha = maskAlpha
+                maskAlpha = maskAlpha,
+                maskWidth = maskWidth,
+                maskHeight = maskHeight
             )
         } else {
             null
@@ -214,6 +230,8 @@ class Ia2PostGenerationEvaluator(
         baseRequest: GenerationRequest,
         secondPassModelId: String,
         maskAlpha: IntArray?,
+        maskWidth: Int = baseRequest.width,
+        maskHeight: Int = baseRequest.height,
         denoiseStrength: Float = (baseRequest.denoiseStrength * 0.72f).coerceIn(0.25f, 0.75f),
         onProgress: (GenerationProgress) -> Unit = {}
     ): Ia2EvaluationReport {
@@ -223,6 +241,8 @@ class Ia2PostGenerationEvaluator(
             baseRequest = baseRequest,
             secondPassModelId = secondPassModelId,
             maskAlpha = maskAlpha,
+            maskWidth = maskWidth,
+            maskHeight = maskHeight,
             denoiseStrength = denoiseStrength,
             forceSecondPass = true,
             onProgress = onProgress

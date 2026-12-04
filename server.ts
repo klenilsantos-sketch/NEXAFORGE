@@ -8,7 +8,9 @@ import {
   inspectLocalModelsStatus,
   MissingModelWeightsError,
   runLocalNeuralGeneration,
+  runLocalNeuralMaskRefinement,
   runLocalNeuralSecondPass,
+  runLocalNeuralSegmentation,
 } from './src/server/localOnnxEngine';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -214,6 +216,126 @@ const CATALOG_ITEMS: CatalogSeedItem[] = [
     callers: ['localImagePipeline.ts'],
     fallbackCode: '// advancedCpuModules.ts',
   },
+  {
+    id: 'gen_motor_central',
+    catalogId: 'cat_generation',
+    stepOrder: 6,
+    name: 'Motor Central — Orquestração de Regras e Pipeline',
+    isGeneralEngine: false,
+    purpose: 'Aplica perfis de restrição, salvaguardas imutáveis, sincroniza rules/nexaforge_rules.json e coordena execução MNN.',
+    relativePath: 'NexaForgeStudio/app/src/main/java/com/nexaforge/studio/engine/core/MotorCentralGeracaoEdicao.kt',
+    language: 'Kotlin',
+    reloadNature: 'Requer rebuild do APK',
+    isProtectedCore: true,
+    dependencies: ['AiPipelineCoordinator', 'GenerationRequestMapper', 'MnnModelStore'],
+    callers: ['GenerateImageUseCase.kt', 'CustomizationViewModel.kt'],
+    fallbackCode: '// MotorCentralGeracaoEdicao.kt',
+  },
+  {
+    id: 'gen_model_store',
+    catalogId: 'cat_generation',
+    stepOrder: 7,
+    name: 'MnnModelStore — Validação Estrita MNN + tokenizer.json',
+    isGeneralEngine: false,
+    purpose: 'Valida pesos MNN locais (unet, clip_v2, vae_decoder/encoder, pos_emb, token_emb) e JSON real do tokenizer.json.',
+    relativePath: 'NexaForgeStudio/app/src/main/java/com/nexaforge/studio/engine/generation/MnnModelStore.kt',
+    language: 'Kotlin',
+    reloadNature: 'Requer rebuild do APK',
+    isProtectedCore: false,
+    dependencies: ['assets/mnn_sd15_tokenizer/tokenizer.json'],
+    callers: ['MnnGenerationAdapter.kt', 'MotorCentralGeracaoEdicao.kt'],
+    fallbackCode: '// MnnModelStore.kt',
+  },
+  {
+    id: 'gen_cpp_core',
+    catalogId: 'cat_generation',
+    stepOrder: 8,
+    name: 'Motor Nativo C++ — stable_diffusion_core.cpp (MagicWX/LocalDream)',
+    isGeneralEngine: false,
+    purpose: 'Implementação nativa ARM64 CPU/OpenCL/QNN para TXT2IMG, IMG2IMG e INPAINT com SSE e blending Laplaciano.',
+    relativePath: 'NexaForgeStudio/app/src/main/cpp/stable_diffusion_core.cpp',
+    language: 'C++',
+    reloadNature: 'Requer rebuild do APK',
+    isProtectedCore: false,
+    dependencies: ['localdream/PipelineSd15Cpu.hpp', 'localdream/RequestParser.hpp', 'localdream/TextEncoder.hpp'],
+    callers: ['MnnGenerationAdapter.kt'],
+    fallbackCode: '// stable_diffusion_core.cpp',
+  },
+  {
+    id: 'gen_hpp_pipeline_cpu',
+    catalogId: 'cat_generation',
+    stepOrder: 9,
+    name: 'Header Nativo C++ — PipelineSd15Cpu.hpp',
+    isGeneralEngine: false,
+    purpose: 'Pipeline de difusão SD 1.5 em CPU ARM64 via MNN (txt2img, img2img e inpaint).',
+    relativePath: 'NexaForgeStudio/app/src/main/cpp/localdream/PipelineSd15Cpu.hpp',
+    language: 'C++',
+    reloadNature: 'Requer rebuild do APK',
+    isProtectedCore: false,
+    dependencies: ['localdream/Pipeline.hpp', 'localdream/Scheduler.hpp'],
+    callers: ['stable_diffusion_core.cpp'],
+    fallbackCode: '// PipelineSd15Cpu.hpp',
+  },
+  {
+    id: 'gen_hpp_request_parser',
+    catalogId: 'cat_generation',
+    stepOrder: 10,
+    name: 'Header Nativo C++ — RequestParser.hpp',
+    isGeneralEngine: false,
+    purpose: 'Decodifica JSON, Base64 e máscara em escala de cinza para requisições txt2img/img2img/inpaint.',
+    relativePath: 'NexaForgeStudio/app/src/main/cpp/localdream/RequestParser.hpp',
+    language: 'C++',
+    reloadNature: 'Requer rebuild do APK',
+    isProtectedCore: false,
+    dependencies: ['nlohmann/json.hpp'],
+    callers: ['stable_diffusion_core.cpp'],
+    fallbackCode: '// RequestParser.hpp',
+  },
+  {
+    id: 'gen_hpp_text_encoder',
+    catalogId: 'cat_generation',
+    stepOrder: 11,
+    name: 'Header Nativo C++ — TextEncoder.hpp & PromptProcessor.hpp',
+    isGeneralEngine: false,
+    purpose: 'Tokenização BPE com tokenizer.json e codificação CLIP com suporte a pesos (palavra:peso).',
+    relativePath: 'NexaForgeStudio/app/src/main/cpp/localdream/TextEncoder.hpp',
+    language: 'C++',
+    reloadNature: 'Requer rebuild do APK',
+    isProtectedCore: false,
+    dependencies: ['localdream/PromptProcessor.hpp', 'tokenizer.json'],
+    callers: ['PipelineSd15Cpu.hpp'],
+    fallbackCode: '// TextEncoder.hpp',
+  },
+  {
+    id: 'gen_hpp_laplacian',
+    catalogId: 'cat_generation',
+    stepOrder: 12,
+    name: 'Header Nativo C++ — LaplacianBlend.hpp',
+    isGeneralEngine: false,
+    purpose: 'Fusão piramidal Laplaciana de bordas em modo INPAINT para preservar áreas fora da máscara.',
+    relativePath: 'NexaForgeStudio/app/src/main/cpp/localdream/LaplacianBlend.hpp',
+    language: 'C++',
+    reloadNature: 'Requer rebuild do APK',
+    isProtectedCore: false,
+    dependencies: [],
+    callers: ['PipelineSd15Cpu.hpp'],
+    fallbackCode: '// LaplacianBlend.hpp',
+  },
+  {
+    id: 'gen_hpp_prompt_proc',
+    catalogId: 'cat_generation',
+    stepOrder: 13,
+    name: 'Header Nativo C++ — PromptProcessor.hpp',
+    isGeneralEngine: false,
+    purpose: 'Parser nativo de pesos e tokens CLIP para prompts positivos e negativos.',
+    relativePath: 'NexaForgeStudio/app/src/main/cpp/localdream/PromptProcessor.hpp',
+    language: 'C++',
+    reloadNature: 'Requer rebuild do APK',
+    isProtectedCore: false,
+    dependencies: [],
+    callers: ['TextEncoder.hpp'],
+    fallbackCode: '// PromptProcessor.hpp',
+  },
   // 2. IA 1
   {
     id: 'ia1_general',
@@ -274,6 +396,36 @@ const CATALOG_ITEMS: CatalogSeedItem[] = [
     callers: ['age_engine.py'],
     fallbackCode: '# segmentation.py',
   },
+  {
+    id: 'ia2_step_onnx_refiner',
+    catalogId: 'cat_ia2_masks',
+    stepOrder: 2,
+    name: 'Passo 2 — LocalEdgeMattingRefiner.kt (ONNX u2net_human_seg + Chamfer)',
+    isGeneralEngine: false,
+    purpose: 'Refina bordas de máscaras editáveis usando ONNX Runtime (u2net_human_seg.onnx) mantendo regiões travadas 100% intactas.',
+    relativePath: 'NexaForgeStudio/app/src/main/java/com/nexaforge/studio/engine/segmentation/LocalEdgeMattingRefiner.kt',
+    language: 'Kotlin',
+    reloadNature: 'Requer rebuild do APK',
+    isProtectedCore: false,
+    dependencies: ['onnxruntime-android', 'u2net_human_seg.onnx'],
+    callers: ['SegmentationRepository.kt', 'RefineSelectionUseCase.kt'],
+    fallbackCode: '// LocalEdgeMattingRefiner.kt',
+  },
+  {
+    id: 'ia2_step_evaluator',
+    catalogId: 'cat_ia2_masks',
+    stepOrder: 3,
+    name: 'Passo 3 — Ia2PostGenerationEvaluator.kt (Avaliação e 2ª Passagem)',
+    isGeneralEngine: false,
+    purpose: 'Avalia contraste, nitidez e preservação mascarada pós-geração para recomendar ou orientar a 2ª passagem da IA 1.',
+    relativePath: 'NexaForgeStudio/app/src/main/java/com/nexaforge/studio/engine/orchestration/Ia2PostGenerationEvaluator.kt',
+    language: 'Kotlin',
+    reloadNature: 'Requer rebuild do APK',
+    isProtectedCore: false,
+    dependencies: ['GenerationRequestMapper'],
+    callers: ['GenerationViewModel.kt'],
+    fallbackCode: '// Ia2PostGenerationEvaluator.kt',
+  },
   // 4. PROMPT STUDIO
   {
     id: 'prompt_general',
@@ -326,13 +478,13 @@ const CATALOG_ITEMS: CatalogSeedItem[] = [
     name: 'Código do Motor Geral — Gerenciador de Restrições e Salvaguardas',
     isGeneralEngine: true,
     purpose: 'Valida perfis configuráveis (Familiar, Cinematográfico, Documentário, Personalizado) mantendo salvaguardas de integridade imutáveis.',
-    relativePath: 'NexaForgeStudio/app/src/main/java/com/nexaforge/studio/restrictions/RestrictionsManager.kt',
+    relativePath: 'NexaForgeStudio/app/src/main/java/com/nexaforge/studio/engine/core/MotorCentralGeracaoEdicao.kt',
     language: 'Kotlin',
     reloadNature: 'Requer rebuild do APK',
     isProtectedCore: true,
     dependencies: ['GenerationRequest', 'SelectionPackage'],
     callers: ['GenerateImageUseCase.kt', 'CustomizationViewModel.kt'],
-    fallbackCode: '// RestrictionsManager.kt',
+    fallbackCode: '// MotorCentralGeracaoEdicao.kt',
   },
   // 7. VITRINE DE VEÍCULOS
   {
@@ -545,20 +697,98 @@ function validateCodeSyntax(code: string, language: string): { ok: boolean; mess
     let parens = 0;
     let inSingle = false;
     let inDouble = false;
+    let inTripleDouble = false;
+    let inTripleSingle = false;
+    let inBacktick = false;
+    let inLineComment = false;
+    let inBlockComment = false;
+    const isEscaped = (idx: number) => {
+      let backslashes = 0;
+      let k = idx - 1;
+      while (k >= 0 && code[k] === '\\') {
+        backslashes++;
+        k--;
+      }
+      return backslashes % 2 === 1;
+    };
     for (let i = 0; i < code.length; i++) {
       const ch = code[i];
-      const prev = i > 0 ? code[i - 1] : '';
-      if (ch === "'" && !inDouble && prev !== '\\') inSingle = !inSingle;
-      else if (ch === '"' && !inSingle && prev !== '\\') inDouble = !inDouble;
-      else if (!inSingle && !inDouble) {
-        if (ch === '{') braces++;
-        else if (ch === '}') braces--;
-        else if (ch === '(') parens++;
-        else if (ch === ')') parens--;
+      const next = i + 1 < code.length ? code[i + 1] : '';
+      const next3 = code.slice(i, i + 3);
+      if (inLineComment) {
+        if (ch === '\n') inLineComment = false;
+        continue;
       }
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false;
+          i++;
+        }
+        continue;
+      }
+      if (inTripleDouble) {
+        if (next3 === '"""') {
+          inTripleDouble = false;
+          i += 2;
+        }
+        continue;
+      }
+      if (inTripleSingle) {
+        if (next3 === "'''") {
+          inTripleSingle = false;
+          i += 2;
+        }
+        continue;
+      }
+      if (inSingle) {
+        if (ch === "'" && !isEscaped(i)) inSingle = false;
+        continue;
+      }
+      if (inDouble) {
+        if (ch === '"' && !isEscaped(i)) inDouble = false;
+        continue;
+      }
+      if (inBacktick) {
+        if (ch === '`' && !isEscaped(i)) inBacktick = false;
+        continue;
+      }
+      if (ch === '/' && next === '/') {
+        inLineComment = true;
+        i++;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        inBlockComment = true;
+        i++;
+        continue;
+      }
+      if (next3 === '"""') {
+        inTripleDouble = true;
+        i += 2;
+        continue;
+      }
+      if (next3 === "'''") {
+        inTripleSingle = true;
+        i += 2;
+        continue;
+      }
+      if (ch === "'") inSingle = true;
+      else if (ch === '"') inDouble = true;
+      else if (ch === '`' && lang.includes('typescript')) inBacktick = true;
+      else if (ch === '{') braces++;
+      else if (ch === '}') braces--;
+      else if (ch === '(') parens++;
+      else if (ch === ')') parens--;
+
       if (braces < 0 || parens < 0) {
         return { ok: false, message: 'Chave ou parêntese de fechamento sem abertura correspondente.' };
       }
+    }
+    if (inTripleDouble || inTripleSingle || inDouble || inSingle) {
+      return { ok: false, message: 'String não fechada no código.' };
+    }
+    if (inBlockComment) {
+      return { ok: false, message: 'Comentário de bloco /* ... */ não fechado.' };
     }
     if (braces !== 0) {
       return { ok: false, message: `Chaves desbalanceadas ({ vs }: diferença ${braces}).` };
@@ -770,6 +1000,7 @@ async function startServer() {
     return [
       check('NexaForgeStudio/app/src/main/jniLibs/arm64-v8a/libstable_diffusion_core.so'),
       check('NexaForgeStudio/app/src/main/jniLibs/arm64-v8a/libMNN.so'),
+      check('NexaForgeStudio/app/src/main/assets/mnn_sd15_tokenizer/tokenizer.json'),
       check('NexaForgeStudio/app/src/main/assets/mnn_sd15_tokenizer/tokenizer.mtok'),
     ];
   }
@@ -990,7 +1221,18 @@ async function startServer() {
       };
     });
 
-    res.json({ groups, totalItems: allItems.length });
+    const deletedSet = new Set(state.deletedIds);
+    const deletedItems = [...CATALOG_ITEMS, ...state.createdItems]
+      .filter((it) => deletedSet.has(it.id))
+      .map((it) => ({
+        id: it.id,
+        name: it.name,
+        relativePath: it.relativePath,
+        language: it.language,
+        versionsCount: (state.versions[it.id] ?? []).length,
+      }));
+
+    res.json({ groups, totalItems: allItems.length, deletedItems });
   });
 
   // Detalhe + código real de um item do Subcatálogo ou Motor Geral
@@ -1072,6 +1314,38 @@ async function startServer() {
         : 'Código validado e salvo no workspace com backup automático SHA-256.',
       status: item.reloadNature.includes('APK') ? 'Requer Rebuild APK' : 'Validado',
       sha256: computeSha256(String(code)),
+    });
+  });
+
+  // Criar backup manual explícito com SHA-256
+  app.post('/api/customization/backup', (req: Request, res: Response) => {
+    const { id, code, reason } = req.body ?? {};
+    const state = loadState();
+    const item = getAllCatalogItems(state).find((i) => i.id === id);
+    if (!item) {
+      res.status(404).json({ error: 'Item não encontrado.' });
+      return;
+    }
+    const originalCode = readDiskFileSafe(item.relativePath, item.fallbackCode);
+    const snapshotCode = typeof code === 'string' && code.length > 0
+      ? code
+      : (state.overrides[item.id] ?? originalCode);
+    const historyList = state.versions[item.id] ?? [];
+    const versionId = `bkp_${Date.now()}`;
+    historyList.unshift({
+      versionId,
+      savedAtIso: new Date().toLocaleTimeString('pt-BR'),
+      sha256: computeSha256(snapshotCode),
+      reason: String(reason || 'Backup manual criado pelo usuário'),
+      code: snapshotCode,
+    });
+    state.versions[item.id] = historyList.slice(0, 15);
+    saveState(state);
+    res.json({
+      ok: true,
+      versionId,
+      sha256: computeSha256(snapshotCode),
+      message: `Backup manual ${versionId} criado com SHA-256.`,
     });
   });
 
@@ -1168,6 +1442,11 @@ async function startServer() {
       return;
     }
 
+    const wasDeleted = state.deletedIds.includes(item.id);
+    if (wasDeleted) {
+      state.deletedIds = state.deletedIds.filter((deletedId) => deletedId !== item.id);
+    }
+
     if (versionId) {
       const targetVersion = (state.versions[item.id] ?? []).find((v) => v.versionId === versionId);
       if (!targetVersion) {
@@ -1175,11 +1454,17 @@ async function startServer() {
         return;
       }
       state.overrides[item.id] = targetVersion.code;
-    } else {
+    } else if (!wasDeleted) {
       delete state.overrides[item.id];
     }
     saveState(state);
-    res.json({ ok: true, message: 'Versão restaurada com sucesso.' });
+    res.json({
+      ok: true,
+      restoredFromDeletion: wasDeleted,
+      message: wasDeleted
+        ? `"${item.name}" restaurado ao subcatálogo com sucesso.`
+        : 'Versão restaurada com sucesso.',
+    });
   });
 
   // Restrições reais persistentes
@@ -1328,6 +1613,83 @@ async function startServer() {
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Erro interno na execução da 2ª IA.',
+      });
+    }
+  });
+
+  // IA 1 — Segmentação neural real via U2-Net ONNX CPU (informa explicitamente se pesos ausentes)
+  app.post('/api/inference/segment', async (req: Request, res: Response) => {
+    try {
+      const body = req.body ?? {};
+      const imageDataUrl = String(body.imageDataUrl || '');
+      if (!imageDataUrl) {
+        res.status(400).json({ ok: false, error: 'Imagem de entrada ausente para segmentação.' });
+        return;
+      }
+      const result = await runLocalNeuralSegmentation(
+        imageDataUrl,
+        String(body.focusHint || '')
+      );
+      res.json({ ok: true, requiresPaidApi: false, ...result });
+    } catch (err) {
+      if (err instanceof MissingModelWeightsError) {
+        res.json({
+          ok: true,
+          isNeuralModelActive: false,
+          engineUsed: null,
+          engineId: err.engineId,
+          missingFiles: err.missingFiles,
+          message:
+            'Peso neural u2net_human_seg.onnx ausente em local_models/u2net_human_seg/. O cliente pode usar segmentação heurística explícita ou instalar o arquivo .onnx.',
+        });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Erro interno na segmentação neural.',
+      });
+    }
+  });
+
+  // IA 2 — Refinamento neural de máscaras e bloqueio de vazamento (sem geração de imagem)
+  app.post('/api/inference/refine-mask', async (req: Request, res: Response) => {
+    try {
+      const body = req.body ?? {};
+      const imageDataUrl = String(body.imageDataUrl || '');
+      const maskDataUrl = String(body.maskDataUrl || '');
+      if (!imageDataUrl || !maskDataUrl) {
+        res.status(400).json({
+          ok: false,
+          error: 'imageDataUrl e maskDataUrl são obrigatórios para refinamento da IA 2.',
+        });
+        return;
+      }
+      const result = await runLocalNeuralMaskRefinement({
+        imageDataUrl,
+        maskDataUrl,
+        lockedMaskDataUrl:
+          typeof body.lockedMaskDataUrl === 'string' ? body.lockedMaskDataUrl : undefined,
+        featherPx: typeof body.featherPx === 'number' ? body.featherPx : 4,
+        closeHoles: typeof body.closeHoles === 'boolean' ? body.closeHoles : true,
+        focusHint: typeof body.focusHint === 'string' ? body.focusHint : undefined,
+      });
+      res.json({ ok: true, requiresPaidApi: false, ...result });
+    } catch (err) {
+      if (err instanceof MissingModelWeightsError) {
+        res.json({
+          ok: true,
+          isNeuralModelActive: false,
+          engineUsed: null,
+          engineId: err.engineId,
+          missingFiles: err.missingFiles,
+          message:
+            'Peso neural u2net_human_seg.onnx ausente para IA 2; usando refinamento morfológico Chamfer local.',
+        });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Erro interno no refinamento de máscara IA 2.',
       });
     }
   });

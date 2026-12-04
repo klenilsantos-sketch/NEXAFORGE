@@ -10,7 +10,8 @@ data class RegionRefinementDiff(
     val coverageAfter: Float,
     val changedPixelsPercent: Float,
     val holesClosedCount: Int,
-    val note: String
+    val note: String,
+    val lockedBleedPreventedPixels: Int = 0
 )
 
 data class MaskRefinementReport(
@@ -29,7 +30,10 @@ data class MaskRefinementReport(
 interface MaskRefinementEngine {
     fun isExternalRefinerModelInstalled(): Boolean
 
-    suspend fun refine(selectionPackage: SelectionPackage): MaskRefinementReport
+    suspend fun refine(
+        selectionPackage: SelectionPackage,
+        options: MaskRefinementOptions = MaskRefinementOptions()
+    ): MaskRefinementReport
 
     suspend fun unload()
 }

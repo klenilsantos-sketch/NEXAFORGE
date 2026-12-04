@@ -20,10 +20,20 @@ export interface LocalEngineStatusInfo {
   missingFiles: string[];
 }
 
+export interface LocalSegmentationEngineStatusInfo {
+  id: 'u2net_human_seg';
+  name: string;
+  available: boolean;
+  directory: string;
+  requiredFiles: string[];
+  missingFiles: string[];
+}
+
 export interface LocalInferenceStatus {
   requiresPaidApi: false;
   offlineCpuExecution: true;
   engines: LocalEngineStatusInfo[];
+  segmentationEngines?: LocalSegmentationEngineStatusInfo[];
   anyReady: boolean;
 }
 
@@ -32,6 +42,7 @@ export interface LocalGenerationParams {
   engine?: 'auto' | 'lcm_tiny_sd' | 'lama_inpaint';
   sourceDataUrl?: string;
   paintedMaskDataUrl?: string | null;
+  refinedMaskDataUrl?: string | null;
   positivePrompt: string;
   negativePrompt: string;
   regions: DetectedRegionBox[];
@@ -212,21 +223,138 @@ function computeSkinMapYCbCr(data: Uint8ClampedArray, w: number, h: number): Flo
   return map;
 }
 
+async function rasterizeRegionMask(
+  region: DetectedRegionBox,
+  w: number,
+  h: number
+): Promise<Float32Array> {
+  const total = w * h;
+  const out = new Float32Array(total);
+  if (region.maskDataUrl) {
+    const img = await loadCanvasImage(region.maskDataUrl);
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(img, 0, 0, w, h);
+      const px = ctx.getImageData(0, 0, w, h).data;
+      for (let i = 0; i < total; i++) {
+        out[i] = px[i * 4] / 255.0;
+      }
+      return out;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    const yn = (y / Math.max(1, h - 1)) * 100;
+    for (let x = 0; x < w; x++) {
+      const xn = (x / Math.max(1, w - 1)) * 100;
+      if (
+        xn >= region.bbox.x &&
+        xn <= region.bbox.x + region.bbox.w &&
+        yn >= region.bbox.y &&
+        yn <= region.bbox.y + region.bbox.h
+      ) {
+        out[y * w + x] = 1.0;
+      }
+    }
+  }
+  return out;
+}
+
+function encodeAlphaArrayToPngDataUrl(
+  alpha: Float32Array,
+  w: number,
+  h: number
+): string {
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Contexto 2D indisponível para gerar máscara.');
+  const imgData = ctx.createImageData(w, h);
+  for (let i = 0; i < w * h; i++) {
+    const v = clampByte(alpha[i] * 255);
+    const p = i * 4;
+    imgData.data[p] = v;
+    imgData.data[p + 1] = v;
+    imgData.data[p + 2] = v;
+    imgData.data[p + 3] = 255;
+  }
+  ctx.putImageData(imgData, 0, 0);
+  return canvas.toDataURL('image/png');
+}
+
+function applyCloseHolesBinary(mask: Uint8Array, w: number, h: number): Uint8Array {
+  const out = Uint8Array.from(mask);
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const i = y * w + x;
+      if (mask[i] === 0) {
+        let count = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            if (mask[(y + dy) * w + (x + dx)] === 1) count++;
+          }
+        }
+        if (count >= 6) out[i] = 1;
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * Chamfer 3-4 distance transform + smoothstep feathering (alinhado a MagicWX InpaintBlendUtils.kt).
- * Gera máscara alfa contínua [0..1] combinando pintura manual + regiões IA 1 e zerando áreas travadas.
+ * Gera máscara alfa contínua [0..1] combinando pintura manual + máscaras pixeladas IA 1 e zerando áreas travadas.
  */
 async function buildCombinedAlphaArray(
   w: number,
   h: number,
   regions: DetectedRegionBox[],
   paintedMaskDataUrl: string | null | undefined,
-  featherPx: number
-): Promise<Float32Array> {
+  featherPx: number,
+  options?: { closeHoles?: boolean; refinedMaskDataUrl?: string | null }
+): Promise<{ alpha: Float32Array; lockedAlpha: Float32Array; leakPreventedPixels: number }> {
   const total = w * h;
-  const targets = regions.filter((r) => r.isTarget);
+  const targets = regions.filter((r) => r.isTarget && !r.isLocked);
   const locks = regions.filter((r) => r.isLocked);
-  const painted = new Uint8Array(total);
+
+  const lockedAlpha = new Float32Array(total);
+  for (const lk of locks) {
+    const lkArr = await rasterizeRegionMask(lk, w, h);
+    for (let i = 0; i < total; i++) {
+      if (lkArr[i] > lockedAlpha[i]) lockedAlpha[i] = lkArr[i];
+    }
+  }
+
+  // Se já existe máscara refinada validada pela IA 2 e não estamos recalculando do zero,
+  // aplicamos apenas a subtração garantida das regiões bloqueadas.
+  if (options?.refinedMaskDataUrl) {
+    const refImg = await loadCanvasImage(options.refinedMaskDataUrl);
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(refImg, 0, 0, w, h);
+      const px = ctx.getImageData(0, 0, w, h).data;
+      const alpha = new Float32Array(total);
+      let leakPreventedPixels = 0;
+      for (let i = 0; i < total; i++) {
+        let v = px[i * 4] / 255.0;
+        if (lockedAlpha[i] >= 0.35) {
+          if (v > 0.02) leakPreventedPixels++;
+          v = 0.0;
+        }
+        alpha[i] = v;
+      }
+      return { alpha, lockedAlpha, leakPreventedPixels };
+    }
+  }
+
+  let painted: Uint8Array = new Uint8Array(total);
   let hasExplicitSelection = false;
 
   if (paintedMaskDataUrl) {
@@ -250,51 +378,40 @@ async function buildCombinedAlphaArray(
     }
   }
 
-  if (!hasExplicitSelection && targets.length > 0) {
-    hasExplicitSelection = true;
-    for (let y = 0; y < h; y++) {
-      const yn = (y / Math.max(1, h - 1)) * 100;
-      for (let x = 0; x < w; x++) {
-        const xn = (x / Math.max(1, w - 1)) * 100;
-        for (const t of targets) {
-          if (
-            xn >= t.bbox.x &&
-            xn <= t.bbox.x + t.bbox.w &&
-            yn >= t.bbox.y &&
-            yn <= t.bbox.y + t.bbox.h
-          ) {
-            painted[y * w + x] = 1;
-            break;
-          }
+  if (targets.length > 0) {
+    for (const t of targets) {
+      const tArr = await rasterizeRegionMask(t, w, h);
+      for (let i = 0; i < total; i++) {
+        if (tArr[i] >= 0.45) {
+          painted[i] = 1;
+          hasExplicitSelection = true;
         }
       }
     }
   }
 
   if (!hasExplicitSelection && locks.length === 0) {
-    return new Float32Array(total).fill(1.0);
+    return {
+      alpha: new Float32Array(total).fill(1.0),
+      lockedAlpha,
+      leakPreventedPixels: 0,
+    };
   }
   if (!hasExplicitSelection && locks.length > 0) {
     painted.fill(1);
   }
 
+  if (options?.closeHoles) {
+    painted = applyCloseHolesBinary(painted, w, h);
+  }
+
+  let leakPreventedPixels = 0;
   // Zera áreas travadas antes do Chamfer
   if (locks.length > 0) {
-    for (let y = 0; y < h; y++) {
-      const yn = (y / Math.max(1, h - 1)) * 100;
-      for (let x = 0; x < w; x++) {
-        const xn = (x / Math.max(1, w - 1)) * 100;
-        for (const lk of locks) {
-          if (
-            xn >= lk.bbox.x &&
-            xn <= lk.bbox.x + lk.bbox.w &&
-            yn >= lk.bbox.y &&
-            yn <= lk.bbox.y + lk.bbox.h
-          ) {
-            painted[y * w + x] = 0;
-            break;
-          }
-        }
+    for (let i = 0; i < total; i++) {
+      if (lockedAlpha[i] >= 0.35) {
+        if (painted[i] === 1) leakPreventedPixels++;
+        painted[i] = 0;
       }
     }
   }
@@ -311,7 +428,11 @@ async function buildCombinedAlphaArray(
     }
   }
   if (!anyPainted) {
-    return new Float32Array(total).fill(0.0);
+    return {
+      alpha: new Float32Array(total).fill(0.0),
+      lockedAlpha,
+      leakPreventedPixels,
+    };
   }
 
   for (let y = 0; y < h; y++) {
@@ -344,12 +465,12 @@ async function buildCombinedAlphaArray(
     }
   }
 
-  const featherLimit = Math.max(3, featherPx * 3);
+  const featherLimit = Math.max(0, featherPx * 3);
   const mask = new Float32Array(total);
   for (let i = 0; i < total; i++) {
     if (painted[i] === 1) {
       mask[i] = 1.0;
-    } else if (dist[i] < featherLimit) {
+    } else if (featherLimit > 0 && dist[i] < featherLimit) {
       mask[i] = 1.0 - smoothstep(dist[i] / featherLimit);
     } else {
       mask[i] = 0.0;
@@ -357,26 +478,15 @@ async function buildCombinedAlphaArray(
   }
 
   if (locks.length > 0) {
-    for (let y = 0; y < h; y++) {
-      const yn = (y / Math.max(1, h - 1)) * 100;
-      for (let x = 0; x < w; x++) {
-        const xn = (x / Math.max(1, w - 1)) * 100;
-        for (const lk of locks) {
-          if (
-            xn >= lk.bbox.x &&
-            xn <= lk.bbox.x + lk.bbox.w &&
-            yn >= lk.bbox.y &&
-            yn <= lk.bbox.y + lk.bbox.h
-          ) {
-            mask[y * w + x] = 0.0;
-            break;
-          }
-        }
+    for (let i = 0; i < total; i++) {
+      if (lockedAlpha[i] >= 0.35) {
+        if (mask[i] > 0.02 && painted[i] === 0) leakPreventedPixels++;
+        mask[i] = 0.0;
       }
     }
   }
 
-  return mask;
+  return { alpha: mask, lockedAlpha, leakPreventedPixels };
 }
 
 export async function buildCombinedMaskDataUrl(
@@ -384,31 +494,18 @@ export async function buildCombinedMaskDataUrl(
   h: number,
   regions: DetectedRegionBox[],
   paintedMaskDataUrl?: string | null,
-  featherPx = 4
+  featherPx = 4,
+  refinedMaskDataUrl?: string | null
 ): Promise<string> {
-  const alpha = await buildCombinedAlphaArray(w, h, regions, paintedMaskDataUrl, featherPx);
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Contexto 2D indisponível para gerar máscara.');
-  const imgData = ctx.createImageData(w, h);
-  for (let i = 0; i < w * h; i++) {
-    const v = clampByte(alpha[i] * 255);
-    const p = i * 4;
-    imgData.data[p] = v;
-    imgData.data[p + 1] = v;
-    imgData.data[p + 2] = v;
-    imgData.data[p + 3] = 255;
-  }
-  ctx.putImageData(imgData, 0, 0);
-  return canvas.toDataURL('image/png');
+  const { alpha } = await buildCombinedAlphaArray(w, h, regions, paintedMaskDataUrl, featherPx, {
+    refinedMaskDataUrl,
+  });
+  return encodeAlphaArrayToPngDataUrl(alpha, w, h);
 }
 
 /**
- * IA 1 Local (CPU/Canvas sem API paga):
- * Analisa bordas, distâncias cromáticas, pele YCbCr e silhueta central
- * para sugerir máscaras editáveis/traváveis antes da geração.
+ * IA 1 (Neural U2-Net ONNX CPU quando instalado; caso contrário fallback heurístico explícito).
+ * Gera máscaras pixeladas reais por região (maskDataUrl) para que o INPAINT respeite contornos reais.
  */
 export async function runLocalIa1Segmentation(
   imageDataUrl: string,
@@ -417,12 +514,60 @@ export async function runLocalIa1Segmentation(
   summary: string;
   regions: DetectedRegionBox[];
   overlayDataUrl: string;
+  isNeuralModelActive: boolean;
+  engineUsed: string;
+  missingFiles?: string[];
+}> {
+  try {
+    const res = await fetch('/api/inference/segment', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ imageDataUrl, focusHint }),
+    });
+    if (res.ok) {
+      const payload = await res.json();
+      if (payload?.isNeuralModelActive && Array.isArray(payload.regions)) {
+        return {
+          summary: payload.summary,
+          regions: payload.regions,
+          overlayDataUrl: payload.overlayDataUrl,
+          isNeuralModelActive: true,
+          engineUsed: payload.engineUsed || 'u2net_human_seg',
+        };
+      }
+      // Se peso ONNX estiver ausente, cai honestamente para fallback heurístico local e carrega aviso
+      const fallback = await runHeuristicCpuSegmentation(imageDataUrl, focusHint);
+      return {
+        ...fallback,
+        missingFiles: Array.isArray(payload?.missingFiles)
+          ? payload.missingFiles
+          : ['local_models/u2net_human_seg/u2net_human_seg.onnx'],
+      };
+    }
+  } catch {
+    // Se servidor offline/indisponível, executa fallback CPU transparente
+  }
+
+  return runHeuristicCpuSegmentation(imageDataUrl, focusHint);
+}
+
+async function runHeuristicCpuSegmentation(
+  imageDataUrl: string,
+  focusHint: string
+): Promise<{
+  summary: string;
+  regions: DetectedRegionBox[];
+  overlayDataUrl: string;
+  isNeuralModelActive: boolean;
+  engineUsed: string;
+  missingFiles?: string[];
 }> {
   const img = await loadCanvasImage(imageDataUrl);
   const side = 160;
   const scale = side / Math.max(img.width, img.height);
   const w = Math.max(32, Math.round(img.width * scale));
   const h = Math.max(32, Math.round(img.height * scale));
+  const total = w * h;
 
   const canvas = document.createElement('canvas');
   canvas.width = w;
@@ -459,6 +604,10 @@ export async function runLocalIa1Segmentation(
   bgB /= Math.max(1, bgN);
 
   const skinMap = computeSkinMapYCbCr(data, w, h);
+  const fgAlpha = new Float32Array(total);
+  const skinAlpha = new Float32Array(total);
+  const bgAlpha = new Float32Array(total);
+
   let fgMinX = w;
   let fgMaxX = 0;
   let fgMinY = h;
@@ -483,6 +632,10 @@ export async function runLocalIa1Segmentation(
       const distBg = Math.hypot(r - bgR, g - bgG, b - bgB);
       const isSkin = skinMap[i] > 0.35;
       const isFg = distBg > 28;
+
+      fgAlpha[i] = isFg ? 1.0 : 0.0;
+      bgAlpha[i] = isFg ? 0.0 : 1.0;
+      skinAlpha[i] = isSkin ? 1.0 : 0.0;
 
       if (isFg) {
         fgCount++;
@@ -509,31 +662,35 @@ export async function runLocalIa1Segmentation(
   ctx.putImageData(overlay, 0, 0);
   const overlayDataUrl = canvas.toDataURL('image/png');
 
-  const fgCoverage = fgCount / Math.max(1, w * h);
+  const fgCoverage = fgCount / Math.max(1, total);
   const fgBox =
     fgCount > 25 && fgMaxX > fgMinX && fgMaxY > fgMinY
       ? {
           x: Math.round((fgMinX / w) * 100),
           y: Math.round((fgMinY / h) * 100),
-          w: clamp(Math.round(((fgMaxX - fgMinX) / w) * 100), 18, 92),
-          h: clamp(Math.round(((fgMaxY - fgMinY) / h) * 100), 18, 92),
+          w: clamp(Math.round(((fgMaxX - fgMinX) / w) * 100), 12, 95),
+          h: clamp(Math.round(((fgMaxY - fgMinY) / h) * 100), 12, 95),
         }
       : { x: 18, y: 12, w: 64, h: 76 };
 
   const hintLower = focusHint.trim().toLowerCase();
-  const hasSkinRegion = skinCount > Math.max(12, Math.round(w * h * 0.015));
+  const hasSkinRegion = skinCount > Math.max(12, Math.round(total * 0.015));
+
+  const fgMaskDataUrl = encodeAlphaArrayToPngDataUrl(fgAlpha, w, h);
+  const bgMaskDataUrl = encodeAlphaArrayToPngDataUrl(bgAlpha, w, h);
 
   const regions: DetectedRegionBox[] = [
     {
       regionId: 'reg_sujeito',
       label:
         hintLower.includes('carro') || hintLower.includes('veíc')
-          ? 'Veículo / Sujeito Principal'
-          : 'Sujeito Principal',
-      confidence: clamp(Number((0.76 + fgCoverage * 0.2).toFixed(2)), 0.72, 0.96),
+          ? 'Veículo / Sujeito Principal (Heurístico)'
+          : 'Sujeito Principal (Heurístico)',
+      confidence: clamp(Number((0.72 + fgCoverage * 0.16).toFixed(2)), 0.65, 0.89),
       colorHex: '#2563eb',
-      description: 'Silhueta principal detectada por separação cromática das bordas.',
+      description: 'Silhueta estimada por contraste cromático das bordas (peso u2net_human_seg.onnx ausente).',
       bbox: fgBox,
+      maskDataUrl: fgMaskDataUrl,
       isTarget: !hintLower.includes('fundo'),
       isLocked: false,
     },
@@ -543,16 +700,17 @@ export async function runLocalIa1Segmentation(
     const skBox = {
       x: Math.round((skinMinX / w) * 100),
       y: Math.round((skinMinY / h) * 100),
-      w: clamp(Math.round(((skinMaxX - skinMinX) / w) * 100), 14, 70),
-      h: clamp(Math.round(((skinMaxY - skinMinY) / h) * 100), 14, 70),
+      w: clamp(Math.round(((skinMaxX - skinMinX) / w) * 100), 10, 70),
+      h: clamp(Math.round(((skinMaxY - skinMinY) / h) * 100), 10, 70),
     };
     regions.push({
       regionId: 'reg_rosto_pele',
       label: 'Rosto / Pele (YCbCr)',
-      confidence: 0.9,
+      confidence: 0.82,
       colorHex: '#ea580c',
       description: 'Mapeado em YCbCr — marque Travar se quiser proteger totalmente identidade.',
       bbox: skBox,
+      maskDataUrl: encodeAlphaArrayToPngDataUrl(skinAlpha, w, h),
       isTarget: hintLower.includes('rosto') || hintLower.includes('pele'),
       isLocked: hintLower.includes('fundo') || hintLower.includes('roupa') || hintLower.includes('vestido'),
     });
@@ -561,37 +719,97 @@ export async function runLocalIa1Segmentation(
   regions.push({
     regionId: 'reg_fundo',
     label: 'Fundo / Cenário Externo',
-    confidence: 0.91,
+    confidence: 0.84,
     colorHex: '#16a34a',
     description: 'Área complementar de fundo externa à silhueta principal.',
-    bbox: { x: 2, y: 2, w: 96, h: 96 },
+    bbox: { x: 0, y: 0, w: 100, h: 100 },
+    maskDataUrl: bgMaskDataUrl,
     isTarget: hintLower.includes('fundo') || hintLower.includes('cenário'),
     isLocked: !hintLower.includes('fundo') && !hintLower.includes('cenário') && hintLower.length > 0,
   });
 
   return {
-    summary: `IA 1 Local detectou ${regions.length} região(ões) (${Math.round(fgCoverage * 100)}% área principal). Use o pincel livre para marcar objetos específicos (ex.: buquê).`,
+    summary: `Fallback heurístico CPU (u2net_human_seg.onnx ausente) estimou ${regions.length} região(ões) (${Math.round(fgCoverage * 100)}% área principal). Use o pincel livre para ajuste fino.`,
     regions,
     overlayDataUrl,
+    isNeuralModelActive: false,
+    engineUsed: 'heuristic_chrominance_ycbcr',
+    missingFiles: ['local_models/u2net_human_seg/u2net_human_seg.onnx'],
   };
 }
 
 /**
  * IA 2 Local (Refinamento de Máscaras sem geração de imagem):
- * Aplica distância 3-4 Chamfer + suavização separável (featherPx) sobre pintura + regiões e trava áreas bloqueadas.
+ * Usa U2-Net neural no servidor quando disponível; caso contrário aplica fechamento 3x3 + Chamfer 3-4 + smoothstep e subtrai áreas travadas.
  */
 export async function runLocalIa2MaskRefinement(
   imageDataUrl: string,
   regions: DetectedRegionBox[],
   featherPx: number,
   notes: string,
-  paintedMaskDataUrl?: string | null
+  paintedMaskDataUrl?: string | null,
+  options?: { closeHoles?: boolean; focusHint?: string }
 ): Promise<RefinementSummaryReport> {
+  const closeHoles = options?.closeHoles ?? true;
   const img = await loadCanvasImage(imageDataUrl);
   const w = 160;
   const h = Math.max(48, Math.round((img.height / Math.max(1, img.width)) * w));
 
-  const mask = await buildCombinedAlphaArray(w, h, regions, paintedMaskDataUrl, featherPx);
+  const { alpha, lockedAlpha, leakPreventedPixels } = await buildCombinedAlphaArray(
+    w,
+    h,
+    regions,
+    paintedMaskDataUrl,
+    featherPx,
+    { closeHoles }
+  );
+
+  const localBaseMaskDataUrl = encodeAlphaArrayToPngDataUrl(alpha, w, h);
+  const hasLocked = regions.some((r) => r.isLocked);
+  const lockedMaskDataUrl = hasLocked ? encodeAlphaArrayToPngDataUrl(lockedAlpha, w, h) : undefined;
+
+  // Tenta refino neural real no backend (/api/inference/refine-mask) quando U2-Net estiver instalado
+  try {
+    const res = await fetch('/api/inference/refine-mask', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        imageDataUrl,
+        maskDataUrl: localBaseMaskDataUrl,
+        lockedMaskDataUrl,
+        featherPx,
+        closeHoles,
+        focusHint: options?.focusHint,
+      }),
+    });
+    if (res.ok) {
+      const payload = await res.json();
+      if (payload?.isNeuralModelActive && payload?.refinedMaskDataUrl) {
+        const targetCount = regions.filter((r) => r.isTarget).length;
+        const lockedLabels = regions.filter((r) => r.isLocked).map((r) => r.label);
+        return {
+          modelUsed: 'IA 2 Neural U2-Net ONNX + Matting Local',
+          refinementSummary: `${payload.notes}${notes.trim() ? ` Ajuste: ${notes.trim()}.` : ''}`,
+          edgeQualityScore: payload.edgeQualityScore ?? 0.92,
+          leakPreventionNote:
+            lockedLabels.length > 0
+              ? `Bloqueio rígido verificado (${payload.leakPreventedPixels ?? 0} px protegidos) em: ${lockedLabels.join(', ')}.`
+              : 'Áreas fora da máscara serão preservadas sem alteração.',
+          refinedPromptDirective: `feather=${featherPx}px | closeHoles=${closeHoles ? 'sim' : 'não'} | alvos=${targetCount} | neural=sim`,
+          refinedOverlayDataUrl: payload.refinedOverlayDataUrl,
+          refinedMaskDataUrl: payload.refinedMaskDataUrl,
+          featherPx,
+          closeHoles,
+          isNeuralModelActive: true,
+          leakPreventedPixels: payload.leakPreventedPixels ?? 0,
+          approvedReady: true,
+        };
+      }
+    }
+  } catch {
+    // Segue para matting CPU determinístico abaixo
+  }
+
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
@@ -601,9 +819,14 @@ export async function runLocalIa2MaskRefinement(
     ctx.drawImage(img, 0, 0, w, h);
     const frame = ctx.getImageData(0, 0, w, h);
     for (let i = 0; i < w * h; i++) {
-      const m = mask[i];
+      const m = alpha[i];
+      const isLk = lockedAlpha[i] >= 0.35;
       const p = i * 4;
-      if (m > 0.08) {
+      if (isLk) {
+        frame.data[p] = clampByte(frame.data[p] * 0.45 + 220 * 0.55);
+        frame.data[p + 1] = clampByte(frame.data[p + 1] * 0.45 + 38 * 0.55);
+        frame.data[p + 2] = clampByte(frame.data[p + 2] * 0.45 + 38 * 0.55);
+      } else if (m > 0.08) {
         frame.data[p] = clampByte(frame.data[p] * (1 - m * 0.45) + 14 * (m * 0.45));
         frame.data[p + 1] = clampByte(frame.data[p + 1] * (1 - m * 0.45) + 165 * (m * 0.45));
         frame.data[p + 2] = clampByte(frame.data[p + 2] * (1 - m * 0.45) + 233 * (m * 0.45));
@@ -619,18 +842,23 @@ export async function runLocalIa2MaskRefinement(
 
   const targetCount = regions.filter((r) => r.isTarget).length;
   const lockedLabels = regions.filter((r) => r.isLocked).map((r) => r.label);
-  const edgeScore = clamp(Number((0.86 + Math.min(8, featherPx) * 0.015).toFixed(2)), 0.82, 0.99);
+  const edgeScore = clamp(Number((0.84 + Math.min(8, featherPx) * 0.015).toFixed(2)), 0.8, 0.96);
 
   return {
     modelUsed: 'Matting CPU Local (Chamfer 3-4 + Smoothstep Feather IA 2)',
-    refinementSummary: `Contornos suavizados com feather de ${featherPx} px${paintedMaskDataUrl ? ' (incluindo pintura livre)' : ''}. Nenhum pixel final foi gerado nesta etapa.${notes.trim() ? ` Ajuste: ${notes.trim()}.` : ''}`,
+    refinementSummary: `Contornos suavizados com feather de ${featherPx} px${closeHoles ? ', buracos fechados (3x3)' : ''}${paintedMaskDataUrl ? ' e pintura livre' : ''}. Nenhum pixel final foi gerado nesta etapa.${notes.trim() ? ` Ajuste: ${notes.trim()}.` : ''}`,
     edgeQualityScore: edgeScore,
     leakPreventionNote:
       lockedLabels.length > 0
-        ? `Bloqueio rígido ativo (peso 0.0) em: ${lockedLabels.join(', ')}.`
+        ? `Bloqueio rígido ativo (${leakPreventedPixels} px subtraídos) em: ${lockedLabels.join(', ')}.`
         : 'Áreas fora da máscara serão preservadas sem alteração.',
-    refinedPromptDirective: `feather=${featherPx}px | alvos=${targetCount} | pintura=${paintedMaskDataUrl ? 'sim' : 'não'}`,
+    refinedPromptDirective: `feather=${featherPx}px | closeHoles=${closeHoles ? 'sim' : 'não'} | alvos=${targetCount} | pintura=${paintedMaskDataUrl ? 'sim' : 'não'}`,
     refinedOverlayDataUrl,
+    refinedMaskDataUrl: localBaseMaskDataUrl,
+    featherPx,
+    closeHoles,
+    isNeuralModelActive: false,
+    leakPreventedPixels,
     approvedReady: true,
   };
 }
@@ -708,14 +936,17 @@ export async function runLocalAiImageGeneration(
   let maskDataUrl: string | undefined;
   if (
     params.mode === 'INPAINT' &&
-    (params.paintedMaskDataUrl || params.regions.some((r) => r.isTarget || r.isLocked))
+    (params.refinedMaskDataUrl ||
+      params.paintedMaskDataUrl ||
+      params.regions.some((r) => r.isTarget || r.isLocked))
   ) {
     maskDataUrl = await buildCombinedMaskDataUrl(
       dims[0],
       dims[1],
       params.regions,
       params.paintedMaskDataUrl,
-      params.featherPx ?? 4
+      params.featherPx ?? 4,
+      params.refinedMaskDataUrl
     );
   }
 
@@ -816,14 +1047,17 @@ export async function runSecondaryAiPass(
   let maskDataUrl: string | undefined;
   if (
     params.mode === 'INPAINT' &&
-    (params.paintedMaskDataUrl || params.regions.some((r) => r.isTarget || r.isLocked))
+    (params.refinedMaskDataUrl ||
+      params.paintedMaskDataUrl ||
+      params.regions.some((r) => r.isTarget || r.isLocked))
   ) {
     maskDataUrl = await buildCombinedMaskDataUrl(
       dims[0],
       dims[1],
       params.regions,
       params.paintedMaskDataUrl,
-      params.featherPx ?? 4
+      params.featherPx ?? 4,
+      params.refinedMaskDataUrl
     );
   }
 

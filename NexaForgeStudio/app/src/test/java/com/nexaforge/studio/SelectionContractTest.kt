@@ -172,4 +172,58 @@ class SelectionContractTest {
             events
         )
     }
+
+    @Test
+    fun selectionPackage_withSafeApproval_sealsMetadataAndDetectsTampering() {
+        val base = SelectionPackage(
+            projectId = "proj-seal",
+            originalImagePath = "/tmp/working.png",
+            imageWidth = 512,
+            imageHeight = 512,
+            exifOrientationCorrected = true,
+            masks = listOf(
+                RegionMask(
+                    regionId = "person",
+                    label = "Pessoa",
+                    category = RegionCategory.PERSON,
+                    maskPath = "/tmp/mask_person.png",
+                    width = 512,
+                    height = 512,
+                    confidence = 0.92f,
+                    coverageFraction = 0.42f,
+                    editable = true,
+                    locked = false
+                )
+            ),
+            landmarks = emptyList(),
+            confidenceByRegion = mapOf("person" to 0.92f),
+            unrecognizedRegions = emptyList(),
+            manualEdits = emptyList(),
+            version = 2,
+            approved = false,
+            engineSummary = "ML Kit + TFLite"
+        )
+
+        val sealed = base.withSafeApproval(nowMillis = 1710000000000L, includeDiskFileHashes = false)
+        assertTrue(sealed.approved)
+        assertEquals(1710000000000L, sealed.approvedAtMillis)
+        assertEquals(64, sealed.approvalSealSha256.length)
+        assertTrue(sealed.verifySafeApproval(requireFilesOnDisk = false).isEmpty())
+
+        val decoded = SelectionPackage.fromJsonString(sealed.toJsonString())
+        assertEquals(sealed, decoded)
+        assertTrue(decoded.verifySafeApproval(requireFilesOnDisk = false).isEmpty())
+
+        val tamperedVersion = decoded.copy(version = 3)
+        assertTrue(tamperedVersion.verifySafeApproval(requireFilesOnDisk = false).any { it.contains("Selo") })
+
+        val tamperedLock = decoded.copy(
+            masks = decoded.masks.map { it.copy(locked = true) }
+        )
+        assertTrue(tamperedLock.verifySafeApproval(requireFilesOnDisk = false).any { it.contains("Selo") })
+
+        val missingSeal = base.copy(approved = true)
+        assertTrue(missingSeal.verifySafeApproval(requireFilesOnDisk = false).any { it.contains("ausente") })
+    }
 }
+

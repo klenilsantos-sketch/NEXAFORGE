@@ -79,7 +79,10 @@ class SegmentationRepository(
                 if (m.regionId == regionId) m.copy(locked = nextLocked) else m
             },
             manualEdits = currentPackage.manualEdits + edit,
-            approved = false
+            version = currentPackage.version + 1,
+            approved = false,
+            approvedAtMillis = 0L,
+            approvalSealSha256 = ""
         )
         persistPackageToProject(project, updated, approved = false)
         return updated
@@ -159,7 +162,9 @@ class SegmentationRepository(
             },
             manualEdits = currentPackage.manualEdits + editRecord,
             version = nextVersion,
-            approved = false
+            approved = false,
+            approvedAtMillis = 0L,
+            approvalSealSha256 = ""
         )
 
         val errors = updated.validateContract()
@@ -171,12 +176,13 @@ class SegmentationRepository(
 
     suspend fun refineSelectionWithIa2(
         project: ProjectRecord,
-        currentPackage: SelectionPackage
+        currentPackage: SelectionPackage,
+        options: MaskRefinementOptions = MaskRefinementOptions()
     ): MaskRefinementReport {
         val refiner = requireNotNull(maskRefinementEngine) {
             "Refinador IA 2 não configurado."
         }
-        val report = refiner.refine(currentPackage)
+        val report = refiner.refine(currentPackage, options)
         persistPackageToProject(project, report.afterPackage, approved = false)
         return report
     }
@@ -185,7 +191,11 @@ class SegmentationRepository(
         project: ProjectRecord,
         snapshot: SelectionPackage
     ): SelectionPackage {
-        val unapproved = snapshot.copy(approved = false)
+        val unapproved = snapshot.copy(
+            approved = false,
+            approvedAtMillis = 0L,
+            approvalSealSha256 = ""
+        )
         persistPackageToProject(project, unapproved, approved = false)
         return unapproved
     }
@@ -194,7 +204,24 @@ class SegmentationRepository(
         project: ProjectRecord,
         selectionPackage: SelectionPackage
     ): SelectionPackage {
-        val approved = selectionPackage.copy(approved = true)
+        val contractErrors = selectionPackage.validateContract()
+        require(contractErrors.isEmpty()) {
+            "Pacote de seleção inválido para aprovação: ${contractErrors.joinToString("; ")}"
+        }
+        require(selectionPackage.masks.isNotEmpty()) {
+            "Nenhuma máscara encontrada para aprovação."
+        }
+        val hasEditableTarget = selectionPackage.masks.any { !it.locked && it.editable }
+        require(hasEditableTarget) {
+            "Todas as regiões estão bloqueadas ou não editáveis. Desbloqueie ao menos uma região alvo antes de aprovar."
+        }
+        selectionPackage.masks.forEach { mask ->
+            val f = File(mask.maskPath)
+            require(f.exists() && f.isFile && f.length() > 0L) {
+                "Arquivo da máscara '${mask.label}' não encontrado em disco (${mask.maskPath})."
+            }
+        }
+        val approved = selectionPackage.withSafeApproval(includeDiskFileHashes = true)
         persistPackageToProject(project, approved, approved = true)
         return approved
     }

@@ -311,6 +311,9 @@ fun AppNavHost(
                     onRunRefinement = refinementViewModel::runRefinement,
                     onCancelRefinement = refinementViewModel::cancelRefinement,
                     onSelectRegion = refinementViewModel::selectRegion,
+                    onEdgeFeatherRadiusChange = refinementViewModel::updateEdgeFeatherRadius,
+                    onToggleCloseHoles = refinementViewModel::toggleCloseHoles,
+                    onToggleSuppressLockedBleed = refinementViewModel::toggleSuppressLockedBleed,
                     onRejectAndNavigateBack = {
                         refinementViewModel.rejectAndRestore {
                             navController.popBackStack()
@@ -444,13 +447,17 @@ fun AppNavHost(
                     onSelectModule = customizationViewModel::selectModule,
                     onSearchQueryChange = customizationViewModel::updateSearchQuery,
                     onSelectFile = customizationViewModel::selectCatalogFile,
+                    onSelectCentralRestrictionsFile = customizationViewModel::selectCentralRestrictionsFile,
                     onEditorContentChange = customizationViewModel::updateEditorContent,
                     onClearEditorContent = customizationViewModel::clearEditorContent,
                     onPasteEditorContent = customizationViewModel::pasteEditorContent,
                     onUndoEditorEdit = customizationViewModel::undoEditorEdit,
+                    onRedoEditorEdit = customizationViewModel::redoEditorEdit,
+                    onSearchReplaceEditor = customizationViewModel::searchAndReplaceInEditor,
                     onAuthorChange = customizationViewModel::updateAuthorInput,
                     onReasonChange = customizationViewModel::updateReasonInput,
                     onSaveDraft = customizationViewModel::saveDraftOnly,
+                    onCreateManualBackup = customizationViewModel::createManualBackupForSelected,
                     onValidateDraft = customizationViewModel::validateCurrentDraft,
                     onToggleDiff = customizationViewModel::toggleDiffPreview,
                     onApplyWithBackup = customizationViewModel::applyCurrentWithBackup,
@@ -465,6 +472,12 @@ fun AppNavHost(
                     onAddCustomRestrictionRule = customizationViewModel::addCustomRestrictionRule,
                     onDeleteCustomRestrictionRule = customizationViewModel::deleteCustomRestrictionRule,
                     onResetRestrictionProfile = customizationViewModel::resetRestrictionProfile,
+                    onRequestRestrictionsEditAccess = customizationViewModel::requestRestrictionsEditAccess,
+                    onCancelRestrictionsConfirmation = customizationViewModel::cancelRestrictionsConfirmation,
+                    onProceedRestrictionsToAuth = customizationViewModel::proceedRestrictionsToAuthentication,
+                    onCancelRestrictionsAuth = customizationViewModel::cancelRestrictionsAuthentication,
+                    onAuthenticateRestrictions = customizationViewModel::authenticateRestrictionsAccess,
+                    onLockRestrictionsSession = customizationViewModel::lockRestrictionsEditSession,
                     onNavigateBack = { navController.popBackStack() }
                 )
             }

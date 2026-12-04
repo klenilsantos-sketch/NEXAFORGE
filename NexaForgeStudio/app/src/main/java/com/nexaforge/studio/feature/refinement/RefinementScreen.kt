@@ -18,13 +18,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,6 +55,9 @@ fun RefinementScreen(
     onRunRefinement: () -> Unit,
     onCancelRefinement: () -> Unit,
     onSelectRegion: (String) -> Unit,
+    onEdgeFeatherRadiusChange: (Int) -> Unit = {},
+    onToggleCloseHoles: () -> Unit = {},
+    onToggleSuppressLockedBleed: () -> Unit = {},
     onRejectAndNavigateBack: () -> Unit,
     onAcceptAndContinue: () -> Unit
 ) {
@@ -59,8 +65,12 @@ fun RefinementScreen(
     var showConfidencePanel by rememberSaveable { mutableStateOf(false) }
     var showModelPanel by rememberSaveable { mutableStateOf(false) }
     var showLogsPanel by rememberSaveable { mutableStateOf(false) }
+    var showApprovalDialog by rememberSaveable { mutableStateOf(false) }
 
     val activePackage = uiState.afterPackage ?: uiState.beforePackage
+    val editableMasks = activePackage?.masks?.filter { !it.locked && it.editable }.orEmpty()
+    val lockedMasks = activePackage?.masks?.filter { it.locked || !it.editable }.orEmpty()
+    val hasEditableTarget = editableMasks.isNotEmpty()
     val isBusy = uiState.taskState == TaskVisualState.PROCESSANDO ||
         uiState.taskState == TaskVisualState.CARREGANDO_MODELO
 
@@ -108,6 +118,39 @@ fun RefinementScreen(
                     Icon(Icons.Outlined.AutoFixHigh, contentDescription = null)
                     Spacer(modifier = Modifier.padding(4.dp))
                     Text(if (uiState.afterPackage == null) "Executar IA 2 (Refinar bordas)" else "Reexecutar IA 2")
+                }
+            }
+
+            OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text(
+                        text = "Parâmetros da IA 2 — Suavização de bordas: ${uiState.refinementOptions.edgeFeatherRadius} pass.",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Slider(
+                        value = uiState.refinementOptions.edgeFeatherRadius.toFloat(),
+                        onValueChange = { onEdgeFeatherRadiusChange(it.roundToInt()) },
+                        valueRange = 0f..4f,
+                        steps = 3,
+                        enabled = !isBusy
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        FilterChip(
+                            selected = uiState.refinementOptions.closeHoles,
+                            enabled = !isBusy,
+                            onClick = onToggleCloseHoles,
+                            label = { Text("Fechar buracos internos") }
+                        )
+                        FilterChip(
+                            selected = uiState.refinementOptions.suppressLockedBleed,
+                            enabled = !isBusy,
+                            onClick = onToggleSuppressLockedBleed,
+                            label = { Text("Bloquear vazamento em travadas") }
+                        )
+                    }
                 }
             }
 
@@ -307,14 +350,79 @@ fun RefinementScreen(
                     Text("Rejeitar / Voltar")
                 }
                 Button(
-                    enabled = !isBusy && activePackage != null,
-                    onClick = onAcceptAndContinue,
+                    enabled = !isBusy && activePackage != null && hasEditableTarget,
+                    onClick = { showApprovalDialog = true },
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text("Aceitar máscaras")
+                    Text("Aprovar máscaras")
                 }
             }
+
+            if (!hasEditableTarget && activePackage != null) {
+                Text(
+                    text = "Todas as regiões estão bloqueadas. Volte à Seleção e desbloqueie ao menos uma região antes de aprovar.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
         }
+    }
+
+    if (showApprovalDialog && activePackage != null) {
+        AlertDialog(
+            onDismissRequest = { showApprovalDialog = false },
+            title = { Text("Aprovação Manual Segura (v${activePackage.version})") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Confirme as máscaras que serão seladas com SHA-256 para a etapa de Geração:",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "• Regiões editáveis (${editableMasks.size}): ${editableMasks.joinToString { it.label }}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = if (lockedMasks.isNotEmpty()) {
+                            "• Regiões protegidas (${lockedMasks.size}): ${lockedMasks.joinToString { it.label }}"
+                        } else {
+                            "• Nenhuma região explicitamente travada."
+                        },
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    val totalBleedPrevented = uiState.regionDiffs.sumOf { it.lockedBleedPreventedPixels }
+                    if (totalBleedPrevented > 0) {
+                        Text(
+                            text = "• IA 2 removeu $totalBleedPrevented px de vazamento sobre áreas bloqueadas.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    if (activePackage.unrecognizedRegions.isNotEmpty()) {
+                        Text(
+                            text = "• Atenção: ${activePackage.unrecognizedRegions.size} observação(ões) da IA 1 registrada(s).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showApprovalDialog = false
+                        onAcceptAndContinue()
+                    }
+                ) {
+                    Text("Confirmar e selar")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showApprovalDialog = false }) {
+                    Text("Revisar")
+                }
+            }
+        )
     }
 }
 

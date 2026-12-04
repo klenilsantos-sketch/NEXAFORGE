@@ -72,7 +72,8 @@ class MainActivity : ComponentActivity() {
                 factory = CustomizationViewModel.Factory(
                     patchRepository = app.patchRepository,
                     projectRepository = app.projectRepository,
-                    motorCentral = app.motorCentral
+                    motorCentral = app.motorCentral,
+                    restrictionsAccessGuard = app.restrictionsAccessGuard
                 )
             )
             val vehicleShowcaseViewModel: VehicleShowcaseViewModel = viewModel(

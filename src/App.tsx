@@ -27,6 +27,7 @@ import {
   SCREEN_LIST,
   ScreenRoute,
   SecondaryAction,
+  SelectionApprovalMetadata,
   StoreBackupEntry,
   StoreUiPreferences,
   VehicleCategory,
@@ -293,6 +294,8 @@ export default function App() {
   const [paintedMaskDataUrl, setPaintedMaskDataUrl] = useState<string | null>(null);
   const [refinementReport, setRefinementReport] = useState<RefinementSummaryReport | null>(null);
   const [isSelectionApproved, setIsSelectionApproved] = useState(false);
+  const [selectionApprovalMeta, setSelectionApprovalMeta] =
+    useState<SelectionApprovalMetadata | null>(null);
   const [positivePrompt, setPositivePrompt] = useState('');
   const [negativePrompt, setNegativePrompt] = useState(
     'borrado, baixa resolução, artefatos, distorção'
@@ -423,6 +426,56 @@ export default function App() {
     return entry;
   };
 
+  const invalidateSelectionState = () => {
+    setRegions([]);
+    setPaintedMaskDataUrl(null);
+    setRefinementReport(null);
+    setIsSelectionApproved(false);
+    setSelectionApprovalMeta(null);
+  };
+
+  const buildImageFingerprint = (img: ImportedEditorImage | null): string => {
+    if (!img) return 'no_image';
+    return `${img.workingWidth}x${img.workingHeight}:${img.dataUrl.length}:${img.dataUrl.slice(-48)}`;
+  };
+
+  const sealSelectionApproval = async (viaIa2: boolean) => {
+    const targetLabels = regions
+      .filter((r) => r.isTarget && !r.isLocked)
+      .map((r) => r.label);
+    const lockedLabels = regions.filter((r) => r.isLocked).map((r) => r.label);
+    const hasTargets = targetLabels.length > 0 || Boolean(paintedMaskDataUrl);
+    if (!hasTargets) {
+      setNotice('Nenhuma máscara pintada ou região editável selecionada para aprovar.');
+      return;
+    }
+    const imageFingerprint = buildImageFingerprint(importedImage);
+    const sealInput = JSON.stringify({
+      imageFingerprint,
+      targetLabels,
+      lockedLabels,
+      paintedLen: paintedMaskDataUrl?.length ?? 0,
+      refinedLen: refinementReport?.refinedMaskDataUrl?.length ?? 0,
+      viaIa2,
+    });
+    const sealSha256 = await computeSha256Hex(sealInput);
+    setSelectionApprovalMeta({
+      approvedAtIso: new Date().toLocaleTimeString('pt-BR'),
+      sealSha256,
+      imageFingerprint,
+      targetLabels,
+      lockedLabels,
+      hasManualBrush: Boolean(paintedMaskDataUrl),
+      hasIa2Refinement: viaIa2 && Boolean(refinementReport),
+    });
+    setIsSelectionApproved(true);
+    setNotice(
+      viaIa2
+        ? `Máscaras refinadas aprovadas e seladas (SHA-256 ${sealSha256.slice(0, 8)}).`
+        : `Seleção aprovada e selada (SHA-256 ${sealSha256.slice(0, 8)}) para geração local.`
+    );
+  };
+
   const handleImportComplete = (img: ImportedEditorImage) => {
     if (importedImage) {
       setUndoStack((prev) => [...prev.slice(-9), importedImage]);
@@ -431,10 +484,7 @@ export default function App() {
     }
     setRedoStack([]);
     setImportedImage(img);
-    setRegions([]);
-    setPaintedMaskDataUrl(null);
-    setRefinementReport(null);
-    setIsSelectionApproved(false);
+    invalidateSelectionState();
     setHasUnsavedEdits(false);
   };
 
@@ -453,8 +503,9 @@ export default function App() {
       workingWidth: width,
       workingHeight: height,
     });
+    invalidateSelectionState();
     setHasUnsavedEdits(true);
-    setNotice(actionLabel);
+    setNotice(`${actionLabel} (seleções anteriores revogadas).`);
   };
 
   const handleUndoImage = () => {
@@ -463,7 +514,8 @@ export default function App() {
     setUndoStack((prev) => prev.slice(0, -1));
     setRedoStack((prev) => [...prev, importedImage]);
     setImportedImage(previous);
-    setNotice('Ação desfeita no Editor.');
+    invalidateSelectionState();
+    setNotice('Ação desfeita no Editor (seleção revogada).');
   };
 
   const handleRedoImage = () => {
@@ -472,7 +524,8 @@ export default function App() {
     setRedoStack((prev) => prev.slice(0, -1));
     setUndoStack((prev) => [...prev, importedImage]);
     setImportedImage(next);
-    setNotice('Ação refeita no Editor.');
+    invalidateSelectionState();
+    setNotice('Ação refeita no Editor (seleção revogada).');
   };
 
   const handleGenerationCompleted = (
@@ -497,6 +550,7 @@ export default function App() {
       }
       setRedoStack([]);
       setImportedImage(nextImg);
+      invalidateSelectionState();
       setHasUnsavedEdits(true);
     }
   };
@@ -992,10 +1046,7 @@ export default function App() {
                 setImportedImage(null);
                 setUndoStack([]);
                 setRedoStack([]);
-                setRegions([]);
-                setPaintedMaskDataUrl(null);
-                setRefinementReport(null);
-                setIsSelectionApproved(false);
+                invalidateSelectionState();
               }}
               onNavigate={navigateTo}
               onActionNotice={setNotice}
@@ -1034,16 +1085,15 @@ export default function App() {
                 setRegions(nextRegions);
                 setRefinementReport(null);
                 setIsSelectionApproved(false);
+                setSelectionApprovalMeta(null);
               }}
               onPaintedMaskChange={(nextMask) => {
                 setPaintedMaskDataUrl(nextMask);
                 setRefinementReport(null);
                 setIsSelectionApproved(false);
+                setSelectionApprovalMeta(null);
               }}
-              onApproveSelection={() => {
-                setIsSelectionApproved(true);
-                setNotice('Seleção aprovada e pronta para geração local por prompt.');
-              }}
+              onApproveSelection={() => void sealSelectionApproval(false)}
               onNavigate={navigateTo}
               onActionNotice={setNotice}
             />
@@ -1055,11 +1105,18 @@ export default function App() {
               regions={regions}
               paintedMaskDataUrl={paintedMaskDataUrl}
               refinementReport={refinementReport}
-              onRefinementComplete={(report) => setRefinementReport(report)}
-              onApproveAndContinue={() => {
-                setIsSelectionApproved(true);
-                setNotice('Máscaras refinadas e aprovadas.');
+              onRefinementComplete={(report) => {
+                setRefinementReport(report);
+                setIsSelectionApproved(false);
+                setSelectionApprovalMeta(null);
               }}
+              onRejectRefinement={() => {
+                setRefinementReport(null);
+                setIsSelectionApproved(false);
+                setSelectionApprovalMeta(null);
+                setNotice('Refinamento IA 2 descartado; retornando para a Seleção.');
+              }}
+              onApproveAndContinue={() => void sealSelectionApproval(true)}
               onNavigate={navigateTo}
               onActionNotice={setNotice}
             />
@@ -1071,6 +1128,8 @@ export default function App() {
               regions={regions}
               paintedMaskDataUrl={paintedMaskDataUrl}
               isSelectionApproved={isSelectionApproved}
+              selectionApprovalMeta={selectionApprovalMeta}
+              expectedImageFingerprint={buildImageFingerprint(importedImage)}
               refinementReport={refinementReport}
               positivePrompt={positivePrompt}
               negativePrompt={negativePrompt}
@@ -1078,10 +1137,6 @@ export default function App() {
               extraPanelFlag={extraFlag}
               onPositivePromptChange={setPositivePrompt}
               onNegativePromptChange={setNegativePrompt}
-              onApproveSelection={() => {
-                setIsSelectionApproved(true);
-                setNotice('Seleção aprovada para edição.');
-              }}
               onGenerationCompleted={handleGenerationCompleted}
               onNavigate={navigateTo}
               onActionNotice={setNotice}

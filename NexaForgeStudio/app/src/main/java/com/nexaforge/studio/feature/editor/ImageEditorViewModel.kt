@@ -119,6 +119,9 @@ class ImageEditorViewModel(
                 val updatedProject = projectRepository.saveProject(
                     project.copy(
                         originalImagePath = result.workingFile.absolutePath,
+                        maskBundleJson = null,
+                        manualEditsJson = null,
+                        approvedSelectionVersion = 0,
                         isSelectionApproved = false
                     )
                 )
@@ -310,7 +313,15 @@ class ImageEditorViewModel(
             try {
                 val project = ensureProjectOpen()
                 val savedFile = processor.saveWorkingCopy(project.id, current)
-                projectRepository.saveProject(project.copy(originalImagePath = savedFile.absolutePath))
+                projectRepository.saveProject(
+                    project.copy(
+                        originalImagePath = savedFile.absolutePath,
+                        maskBundleJson = null,
+                        manualEditsJson = null,
+                        approvedSelectionVersion = 0,
+                        isSelectionApproved = false
+                    )
+                )
                 _uiState.update {
                     it.copy(
                         workingFilePath = savedFile.absolutePath,

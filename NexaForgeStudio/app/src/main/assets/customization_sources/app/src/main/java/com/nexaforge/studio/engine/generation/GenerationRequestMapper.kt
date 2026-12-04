@@ -28,6 +28,8 @@ data class MappedGenerationPayload(
     val basePreviewBitmap: Bitmap? = null,
     val maskPreviewBitmap: Bitmap? = null,
     val combinedMaskAlpha: IntArray? = null,
+    val maskWidth: Int = 0,
+    val maskHeight: Int = 0,
     val maskCoverageFraction: Float = 0f,
     val lockedPreservedCount: Int = 0
 )
@@ -65,12 +67,11 @@ class GenerationRequestMapper {
         maxCpuEdgePx: Int = 512
     ): MappedGenerationPayload {
         if (selection != null) {
-            require(selection.approved) {
-                "A seleção precisa ser aprovada antes da geração."
-            }
-            val contractErrors = selection.validateContract()
-            require(contractErrors.isEmpty()) {
-                "Contrato de seleção inválido: ${contractErrors.joinToString("; ")}"
+            val approvalErrors = selection.verifySafeApproval(
+                requireFilesOnDisk = selection.masks.isNotEmpty()
+            )
+            require(approvalErrors.isEmpty()) {
+                "A seleção precisa ser aprovada de forma íntegra antes da geração: ${approvalErrors.joinToString("; ")}"
             }
         }
 
@@ -222,6 +223,8 @@ class GenerationRequestMapper {
             basePreviewBitmap = scaledBase,
             maskPreviewBitmap = maskBitmap,
             combinedMaskAlpha = combinedAlpha,
+            maskWidth = alignedWidth,
+            maskHeight = alignedHeight,
             maskCoverageFraction = coverage,
             lockedPreservedCount = lockedCount
         )
@@ -248,41 +251,8 @@ class GenerationRequestMapper {
         }
     }
 
-    private fun decodeOrientedBitmap(file: File, maxEdge: Int): Bitmap {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.absolutePath, bounds)
-        var sampleSize = 1
-        while (bounds.outWidth / sampleSize > maxEdge * 2 || bounds.outHeight / sampleSize > maxEdge * 2) {
-            sampleSize *= 2
-        }
-        val opts = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val decoded = BitmapFactory.decodeFile(file.absolutePath, opts)
-            ?: throw IllegalStateException("Não foi possível decodificar a imagem base: ${file.name}")
-
-        val orientation = runCatching {
-            ExifInterface(file.absolutePath).getAttributeInt(
-                ExifInterface.TAG_ORIENTATION,
-                ExifInterface.ORIENTATION_NORMAL
-            )
-        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-
-        val matrix = Matrix()
-        when (orientation) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
-            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
-            else -> return decoded
-        }
-
-        val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
-        if (rotated !== decoded) decoded.recycle()
-        return rotated
-    }
+    private fun decodeOrientedBitmap(file: File, maxEdge: Int): Bitmap =
+        Companion.decodeOrientedBitmap(file, maxEdge)
 
     private fun scaleBitmapExact(source: Bitmap, targetWidth: Int, targetHeight: Int): Bitmap {
         if (source.width == targetWidth && source.height == targetHeight) return source
@@ -296,6 +266,42 @@ class GenerationRequestMapper {
     }
 
     companion object {
+        fun decodeOrientedBitmap(file: File, maxEdge: Int): Bitmap {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            var sampleSize = 1
+            while (bounds.outWidth / sampleSize > maxEdge * 2 || bounds.outHeight / sampleSize > maxEdge * 2) {
+                sampleSize *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val decoded = BitmapFactory.decodeFile(file.absolutePath, opts)
+                ?: throw IllegalStateException("Não foi possível decodificar a imagem base: ${file.name}")
+
+            val orientation = runCatching {
+                ExifInterface(file.absolutePath).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+            val matrix = Matrix()
+            when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+                else -> return decoded
+            }
+
+            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            if (rotated !== decoded) decoded.recycle()
+            return rotated
+        }
+
         /**
          * Combina camadas de alfa `[0..255]`:
          * - Regiões não bloqueadas expandem a máscara branca (valor máximo).
@@ -401,10 +407,38 @@ class GenerationRequestMapper {
             )
         }
 
+        fun scaleAlphaMaskNearest(
+            maskAlpha: IntArray,
+            srcWidth: Int,
+            srcHeight: Int,
+            dstWidth: Int,
+            dstHeight: Int
+        ): IntArray {
+            if (srcWidth == dstWidth && srcHeight == dstHeight && maskAlpha.size == dstWidth * dstHeight) {
+                return maskAlpha
+            }
+            require(srcWidth > 0 && srcHeight > 0 && maskAlpha.size == srcWidth * srcHeight) {
+                "Dimensões da máscara incompatíveis (${srcWidth}x${srcHeight} vs ${maskAlpha.size})."
+            }
+            val out = IntArray(dstWidth * dstHeight)
+            for (y in 0 until dstHeight) {
+                val sy = (y * srcHeight / dstHeight).coerceIn(0, srcHeight - 1)
+                val rowSrc = sy * srcWidth
+                val rowDst = y * dstWidth
+                for (x in 0 until dstWidth) {
+                    val sx = (x * srcWidth / dstWidth).coerceIn(0, srcWidth - 1)
+                    out[rowDst + x] = maskAlpha[rowSrc + sx]
+                }
+            }
+            return out
+        }
+
         fun compareBitmapsByMask(
             original: Bitmap,
             generated: Bitmap,
-            maskAlpha: IntArray?
+            maskAlpha: IntArray?,
+            maskWidth: Int? = null,
+            maskHeight: Int? = null
         ): PreservedVsEditedComparison {
             val w = original.width
             val h = original.height
@@ -419,10 +453,19 @@ class GenerationRequestMapper {
             genScaled.getPixels(genPx, 0, w, 0, 0, w, h)
             if (genScaled !== generated) genScaled.recycle()
 
-            val alignedMask = if (maskAlpha != null && maskAlpha.size == w * h) {
-                maskAlpha
-            } else {
-                null
+            val alignedMask = when {
+                maskAlpha == null -> null
+                maskAlpha.size == w * h -> maskAlpha
+                maskWidth != null && maskHeight != null && maskAlpha.size == maskWidth * maskHeight ->
+                    scaleAlphaMaskNearest(maskAlpha, maskWidth, maskHeight, w, h)
+                else -> {
+                    val side = kotlin.math.sqrt(maskAlpha.size.toDouble()).toInt()
+                    if (side > 0 && side * side == maskAlpha.size) {
+                        scaleAlphaMaskNearest(maskAlpha, side, side, w, h)
+                    } else {
+                        null
+                    }
+                }
             }
             return computePreservedVsEditedComparisonFromArgb(origPx, genPx, alignedMask)
         }

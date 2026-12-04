@@ -299,7 +299,8 @@ class MotorCentralGeracaoEdicao(
                 applyWorkspaceRulesJson(
                     jsonContent = existingWorkspaceRules.readText(Charsets.UTF_8),
                     author = "workspace_init_sync",
-                    recordAudit = false
+                    recordAudit = false,
+                    syncWorkspaceFile = false
                 )
             }
         }
@@ -604,7 +605,8 @@ class MotorCentralGeracaoEdicao(
     fun applyWorkspaceRulesJson(
         jsonContent: String,
         author: String = "workspace_rules",
-        recordAudit: Boolean = true
+        recordAudit: Boolean = true,
+        syncWorkspaceFile: Boolean = true
     ): RestrictionMutationResult {
         val (currentActive, profiles) = loadStateOrDefault()
         val currentState = profiles[currentActive] ?: defaultProfileState(currentActive)
@@ -684,7 +686,7 @@ class MotorCentralGeracaoEdicao(
         persistState(
             activeProfileId = targetProfileId,
             profiles = updatedMap,
-            syncWorkspaceFile = true,
+            syncWorkspaceFile = syncWorkspaceFile,
             policyOverride = policy
         )
 

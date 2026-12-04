@@ -26,6 +26,7 @@ import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -35,6 +36,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -80,12 +82,16 @@ fun SelectionScreen(
     onOpenRefinement: () -> Unit
 ) {
     var showConfidencePanel by rememberSaveable { mutableStateOf(false) }
+    var showApprovalDialog by rememberSaveable { mutableStateOf(false) }
     val liveStrokePoints = remember { mutableStateListOf<BrushStrokePoint>() }
 
     val pkg = uiState.selectionPackage
     val sourceBitmap = uiState.sourceBitmap
     val maskBitmap = uiState.activeMaskBitmap
     val selectedMask = pkg?.masks?.firstOrNull { it.regionId == uiState.selectedRegionId }
+    val editableMasks = pkg?.masks?.filter { !it.locked && it.editable }.orEmpty()
+    val lockedMasks = pkg?.masks?.filter { it.locked || !it.editable }.orEmpty()
+    val hasEditableTarget = editableMasks.isNotEmpty()
     val isLocked = selectedMask?.locked == true
     val isBusy = uiState.taskState == TaskVisualState.PROCESSANDO ||
         uiState.taskState == TaskVisualState.CARREGANDO_MODELO
@@ -425,12 +431,70 @@ fun SelectionScreen(
             }
 
             Button(
-                enabled = pkg != null && !isBusy,
-                onClick = onApproveAndGenerate,
+                enabled = pkg != null && !isBusy && hasEditableTarget,
+                onClick = { showApprovalDialog = true },
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("Aceitar seleção e ir para Geração")
+                Text("Aprovar seleção e ir para Geração")
+            }
+
+            if (pkg != null && !hasEditableTarget) {
+                Text(
+                    text = "Nenhuma região editável disponível: desbloqueie ao menos uma máscara antes de aprovar.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
             }
         }
+    }
+
+    if (showApprovalDialog && pkg != null) {
+        AlertDialog(
+            onDismissRequest = { showApprovalDialog = false },
+            title = { Text("Aprovação Manual Segura (v${pkg.version})") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Revise a configuração das máscaras antes de selar com SHA-256 para geração:",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "• Alvos editáveis (${editableMasks.size}): ${editableMasks.joinToString { it.label }}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = if (lockedMasks.isNotEmpty()) {
+                            "• Áreas travadas (${lockedMasks.size}): ${lockedMasks.joinToString { it.label }}"
+                        } else {
+                            "• Nenhuma região explicitamente travada."
+                        },
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (pkg.unrecognizedRegions.isNotEmpty()) {
+                        Text(
+                            text = "• Observações da IA 1: ${pkg.unrecognizedRegions.size} item(ns) não reconhecido(s) ou sem modelo.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showApprovalDialog = false
+                        onApproveAndGenerate()
+                    }
+                ) {
+                    Text("Confirmar e aprovar")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showApprovalDialog = false }) {
+                    Text("Cancelar")
+                }
+            }
+        )
     }
 }

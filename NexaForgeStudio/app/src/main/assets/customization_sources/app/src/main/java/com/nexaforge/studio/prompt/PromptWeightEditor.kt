@@ -52,6 +52,9 @@ object PromptWeightEditor {
     const val DEFAULT_WEIGHT = 1.0f
     const val DEFAULT_STEP = 0.1f
 
+    @Volatile
+    var nativePromptParser: ((String) -> String)? = null
+
     private val WEIGHTED_GROUP_REGEX = Regex("""\(([^():]+):([0-9]+(?:[.,][0-9]+)?)\)""")
     private val PAREN_GROUP_REGEX = Regex("""\(([^():]+)\)""")
     private val BRACKET_GROUP_REGEX = Regex("""\[([^\[\]:]+)\]""")
@@ -253,6 +256,30 @@ object PromptWeightEditor {
         return segments
             .filter { abs(it.currentWeight - DEFAULT_WEIGHT) >= 0.05f }
             .map { WeightedTokenSummary(text = it.cleanText, weight = it.currentWeight) }
+    }
+
+    fun extractWeightedSegmentsNativeAware(prompt: String): List<WeightedTokenSummary> {
+        if (prompt.isBlank()) return emptyList()
+        val nativeRaw = runCatching { nativePromptParser?.invoke(prompt) }.getOrNull()
+        if (!nativeRaw.isNullOrBlank()) {
+            val parsed = nativeRaw.lineSequence()
+                .mapNotNull { line ->
+                    val trimmed = line.trim()
+                    if (trimmed.isEmpty()) return@mapNotNull null
+                    val sep = trimmed.lastIndexOf('|')
+                    if (sep <= 0 || sep >= trimmed.lastIndex) return@mapNotNull null
+                    val token = trimmed.substring(0, sep).trim()
+                    val weight = trimmed.substring(sep + 1).trim().toFloatOrNull() ?: return@mapNotNull null
+                    if (token.isEmpty() || !weight.isFinite()) return@mapNotNull null
+                    WeightedTokenSummary(text = token, weight = clampWeight(weight))
+                }
+                .filter { abs(it.weight - DEFAULT_WEIGHT) >= 0.05f }
+                .toList()
+            if (parsed.isNotEmpty()) {
+                return parsed
+            }
+        }
+        return extractWeightedSegments(prompt)
     }
 
     fun formatWeightsSummary(prompt: String): String {

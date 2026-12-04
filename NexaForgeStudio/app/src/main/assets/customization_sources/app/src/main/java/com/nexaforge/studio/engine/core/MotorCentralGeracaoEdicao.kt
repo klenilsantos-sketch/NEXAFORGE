@@ -163,6 +163,14 @@ data class RestrictionsSnapshot(
         get() = profiles[activeProfileId] ?: error("Perfil ativo ausente: $activeProfileId")
 }
 
+data class WorkspaceRulesPolicy(
+    val activeProfileId: RestrictionProfileId = RestrictionProfileId.FAMILIAR,
+    val version: Int = 1,
+    val preserveLockedRegions: Boolean = true,
+    val requireExifOrientationFix: Boolean = true,
+    val excludePersonalPhotosFromCodeExports: Boolean = true
+)
+
 class MotorCentralGeracaoEdicao(
     private val restrictionsRootDir: File,
     private val coordinator: AiPipelineCoordinator = AiPipelineCoordinator(EngineResourceManager()),
@@ -170,7 +178,8 @@ class MotorCentralGeracaoEdicao(
     private val modelStore: MnnModelStore? = null,
     private val requestMapper: GenerationRequestMapper = GenerationRequestMapper(),
     private val segmentationRepository: SegmentationRepository? = null,
-    private val privateImageStorage: PrivateImageStorage? = null
+    private val privateImageStorage: PrivateImageStorage? = null,
+    private val workspaceRulesFile: File? = resolveDefaultWorkspaceRulesFile(restrictionsRootDir)
 ) {
 
     constructor(
@@ -188,13 +197,22 @@ class MotorCentralGeracaoEdicao(
         modelStore = modelStore,
         requestMapper = requestMapper,
         segmentationRepository = segmentationRepository,
-        privateImageStorage = privateImageStorage
+        privateImageStorage = privateImageStorage,
+        workspaceRulesFile = File(context.filesDir, "nexaforge_customization/active/rules/nexaforge_rules.json")
     )
 
     private val stateFile = File(restrictionsRootDir, "restrictions_state.json")
     private val auditLogFile = File(restrictionsRootDir, "restrictions_audit_log.json")
+    private val workspaceFlagsFile = File(restrictionsRootDir, "workspace_rules_policy.json")
+    private val workspaceSafeguardsFile: File? =
+        workspaceRulesFile?.parentFile?.let { File(it, "safeguards_core.json") }
 
     companion object {
+        private fun resolveDefaultWorkspaceRulesFile(restrictionsRootDir: File): File {
+            val baseParent = restrictionsRootDir.parentFile ?: restrictionsRootDir
+            return File(baseParent, "nexaforge_customization/active/rules/nexaforge_rules.json")
+        }
+
         const val SAFEGUARD_LEGAL_CONTENT = "core_safeguard_legal_safety"
         const val SAFEGUARD_SELECTION_GATE = "core_safeguard_selection_approval"
         const val SAFEGUARD_PHOTO_EXPORT = "core_safeguard_photo_isolation"
@@ -273,7 +291,18 @@ class MotorCentralGeracaoEdicao(
     init {
         restrictionsRootDir.mkdirs()
         if (!stateFile.exists()) {
-            persistState(createDefaultSnapshot())
+            persistState(createDefaultSnapshot(), syncWorkspaceFile = false)
+        }
+        val existingWorkspaceRules = workspaceRulesFile
+        if (existingWorkspaceRules != null && existingWorkspaceRules.isFile && existingWorkspaceRules.length() > 0L) {
+            runCatching {
+                applyWorkspaceRulesJson(
+                    jsonContent = existingWorkspaceRules.readText(Charsets.UTF_8),
+                    author = "workspace_init_sync",
+                    recordAudit = false,
+                    syncWorkspaceFile = false
+                )
+            }
         }
     }
 
@@ -558,6 +587,142 @@ class MotorCentralGeracaoEdicao(
     }
 
     @Synchronized
+    fun getWorkspaceRulesPolicy(): WorkspaceRulesPolicy {
+        val (activeId, profiles) = loadStateOrDefault()
+        val activeState = profiles[activeId] ?: defaultProfileState(activeId)
+        val faceRuleEnabled = activeState.rules
+            .firstOrNull { it.id == "rule_face_lock_required" }
+            ?.enabled
+            ?: activeId.defaultRequireLockedFacePreservation
+        val stored = loadWorkspaceFlagsOrDefault(activeId, faceRuleEnabled)
+        return stored.copy(
+            activeProfileId = activeId,
+            preserveLockedRegions = faceRuleEnabled
+        )
+    }
+
+    @Synchronized
+    fun applyWorkspaceRulesJson(
+        jsonContent: String,
+        author: String = "workspace_rules",
+        recordAudit: Boolean = true,
+        syncWorkspaceFile: Boolean = true
+    ): RestrictionMutationResult {
+        val (currentActive, profiles) = loadStateOrDefault()
+        val currentState = profiles[currentActive] ?: defaultProfileState(currentActive)
+        val parsed = runCatching { JSONObject(jsonContent) }.getOrNull()
+        if (parsed == null) {
+            val log = appendAuditLog(
+                profileId = currentActive,
+                ruleId = "workspace_rules_json",
+                action = "INVALID_MODIFICATION_BLOCKED",
+                author = author,
+                accepted = false,
+                versionAfter = currentState.version,
+                detail = "Falha ao aplicar rules/nexaforge_rules.json: JSON inválido."
+            )
+            return RestrictionMutationResult(
+                accepted = false,
+                message = "rules/nexaforge_rules.json inválido; alterações recusadas pelo Motor Central.",
+                activeProfile = currentState,
+                logEntry = log
+            )
+        }
+
+        val rawProfile = parsed.optString("activeProfile").trim()
+        val targetProfileId = parseProfileId(rawProfile)
+        if (targetProfileId == null) {
+            val log = appendAuditLog(
+                profileId = currentActive,
+                ruleId = "workspace_rules_json",
+                action = "INVALID_MODIFICATION_BLOCKED",
+                author = author,
+                accepted = false,
+                versionAfter = currentState.version,
+                detail = "Perfil inválido em rules/nexaforge_rules.json: '$rawProfile'."
+            )
+            return RestrictionMutationResult(
+                accepted = false,
+                message = "Perfil inválido em rules/nexaforge_rules.json: '$rawProfile'.",
+                activeProfile = currentState,
+                logEntry = log
+            )
+        }
+
+        val editableObj = parsed.optJSONObject("editableRules") ?: JSONObject()
+        val preserveLocked = editableObj.optBoolean(
+            "preserveLockedRegions",
+            targetProfileId.defaultRequireLockedFacePreservation
+        )
+        val requireExif = editableObj.optBoolean("requireExifOrientationFix", true)
+        val excludePhotos = editableObj.optBoolean("excludePersonalPhotosFromCodeExports", true)
+        val version = parsed.optInt("version", currentState.version).coerceAtLeast(1)
+
+        val baseTargetState = profiles[targetProfileId] ?: defaultProfileState(targetProfileId)
+        val updatedRules = baseTargetState.rules.map { rule ->
+            if (rule.id == "rule_face_lock_required") {
+                rule.copy(enabled = preserveLocked, version = rule.version + 1)
+            } else {
+                rule
+            }
+        }
+        val updatedTargetState = baseTargetState.copy(
+            rules = updatedRules,
+            version = maxOf(baseTargetState.version + 1, version),
+            updatedAtMillis = System.currentTimeMillis()
+        )
+        val updatedMap = profiles.toMutableMap().apply {
+            put(targetProfileId, updatedTargetState)
+        }
+
+        val policy = WorkspaceRulesPolicy(
+            activeProfileId = targetProfileId,
+            version = updatedTargetState.version,
+            preserveLockedRegions = preserveLocked,
+            requireExifOrientationFix = requireExif,
+            excludePersonalPhotosFromCodeExports = excludePhotos
+        )
+        saveWorkspaceFlags(policy)
+        persistState(
+            activeProfileId = targetProfileId,
+            profiles = updatedMap,
+            syncWorkspaceFile = syncWorkspaceFile,
+            policyOverride = policy
+        )
+
+        val log = if (recordAudit) {
+            appendAuditLog(
+                profileId = targetProfileId,
+                ruleId = "workspace_rules_json",
+                action = "WORKSPACE_RULES_SYNCED",
+                author = author,
+                accepted = true,
+                versionAfter = updatedTargetState.version,
+                detail = "rules/nexaforge_rules.json sincronizado no Motor Central: perfil=${targetProfileId.displayName}, preserveLocked=$preserveLocked, requireExif=$requireExif, excludePhotos=$excludePhotos."
+            )
+        } else {
+            RuleChangeLogEntry(
+                entryId = "init_sync",
+                timestampMillis = System.currentTimeMillis(),
+                profileId = targetProfileId,
+                ruleId = "workspace_rules_json",
+                action = "WORKSPACE_RULES_SYNCED",
+                author = author,
+                accepted = true,
+                versionAfter = updatedTargetState.version,
+                detail = "Sincronização inicial de rules/nexaforge_rules.json concluída."
+            )
+        }
+
+        return RestrictionMutationResult(
+            accepted = true,
+            message = "Regras rules/nexaforge_rules.json sincronizadas com o Motor Central (${targetProfileId.displayName}).",
+            activeProfile = updatedTargetState,
+            logEntry = log
+        )
+    }
+
+    @Synchronized
     fun switchActiveProfile(
         profileId: RestrictionProfileId,
         author: String = "usuario_local"
@@ -567,7 +732,15 @@ class MotorCentralGeracaoEdicao(
         val updatedProfiles = profiles.toMutableMap().apply {
             put(profileId, targetState)
         }
-        persistState(activeProfileId = profileId, profiles = updatedProfiles)
+        val faceLocked = targetState.rules.firstOrNull { it.id == "rule_face_lock_required" }?.enabled
+            ?: profileId.defaultRequireLockedFacePreservation
+        val nextPolicy = loadWorkspaceFlagsOrDefault(profileId, faceLocked).copy(
+            activeProfileId = profileId,
+            version = targetState.version,
+            preserveLockedRegions = faceLocked
+        )
+        saveWorkspaceFlags(nextPolicy)
+        persistState(activeProfileId = profileId, profiles = updatedProfiles, syncWorkspaceFile = true, policyOverride = nextPolicy)
 
         val log = appendAuditLog(
             profileId = profileId,
@@ -678,7 +851,17 @@ class MotorCentralGeracaoEdicao(
             updatedAtMillis = System.currentTimeMillis()
         )
         val updatedMap = profiles.toMutableMap().apply { put(profileId, updatedProfile) }
-        persistState(activeId, updatedMap)
+        if (profileId == activeId && ruleId == "rule_face_lock_required") {
+            val nextPolicy = loadWorkspaceFlagsOrDefault(activeId, enabled).copy(
+                activeProfileId = activeId,
+                version = updatedProfile.version,
+                preserveLockedRegions = enabled
+            )
+            saveWorkspaceFlags(nextPolicy)
+            persistState(activeId, updatedMap, syncWorkspaceFile = true, policyOverride = nextPolicy)
+        } else {
+            persistState(activeId, updatedMap, syncWorkspaceFile = (profileId == activeId))
+        }
 
         val log = appendAuditLog(
             profileId = profileId,
@@ -919,6 +1102,31 @@ class MotorCentralGeracaoEdicao(
             )
         }
 
+        // 2.5 Regras de integridade de entrada definidas em rules/nexaforge_rules.json e sincronizadas no Motor Central
+        val workspacePolicy = getWorkspaceRulesPolicy()
+        if (workspacePolicy.requireExifOrientationFix &&
+            request.mode != GenerationMode.TXT2IMG &&
+            request.selection != null &&
+            !request.selection.exifOrientationCorrected
+        ) {
+            return RestrictionEvaluationResult(
+                allowed = false,
+                profileId = profile.profileId,
+                rulesVersion = profile.version,
+                blockingReason = "Bloqueado pela regra requireExifOrientationFix (rules/nexaforge_rules.json): normalize a orientação EXIF da imagem selecionada antes de gerar.",
+                triggeredRuleId = "rule_exif_orientation_fix"
+            )
+        }
+
+        // Verifica também se safeguards_core.json no workspace foi adulterado; salvaguardas imutáveis permanecem ativas
+        val sgFile = workspaceSafeguardsFile
+        if (sgFile != null && sgFile.isFile) {
+            val sgJson = runCatching { JSONObject(sgFile.readText(Charsets.UTF_8)) }.getOrNull()
+            if (sgJson != null && sgJson.optBoolean("legalSafeguardsEditable", false)) {
+                warnings += "Tentativa externa detectada em safeguards_core.json; salvaguardas legais imutáveis continuam bloqueando violações."
+            }
+        }
+
         // 3. Regras editáveis e personalizadas administradas pelo Motor Central
         for (rule in profile.rules) {
             if (!rule.enabled) continue
@@ -1110,13 +1318,18 @@ class MotorCentralGeracaoEdicao(
         )
     }
 
-    private fun persistState(snapshot: RestrictionsSnapshot) {
-        persistState(snapshot.activeProfileId, snapshot.profiles)
+    private fun persistState(
+        snapshot: RestrictionsSnapshot,
+        syncWorkspaceFile: Boolean = false
+    ) {
+        persistState(snapshot.activeProfileId, snapshot.profiles, syncWorkspaceFile = syncWorkspaceFile)
     }
 
     private fun persistState(
         activeProfileId: RestrictionProfileId,
-        profiles: Map<RestrictionProfileId, RestrictionProfileState>
+        profiles: Map<RestrictionProfileId, RestrictionProfileState>,
+        syncWorkspaceFile: Boolean = true,
+        policyOverride: WorkspaceRulesPolicy? = null
     ) {
         val root = JSONObject().apply {
             put("activeProfileId", activeProfileId.name)
@@ -1127,6 +1340,93 @@ class MotorCentralGeracaoEdicao(
             put("profiles", profilesObj)
         }
         stateFile.writeText(root.toString(2), Charsets.UTF_8)
+
+        if (syncWorkspaceFile && workspaceRulesFile != null) {
+            val activeState = profiles[activeProfileId] ?: defaultProfileState(activeProfileId)
+            val faceLocked = activeState.rules.firstOrNull { it.id == "rule_face_lock_required" }?.enabled
+                ?: activeProfileId.defaultRequireLockedFacePreservation
+            val policy = policyOverride ?: loadWorkspaceFlagsOrDefault(activeProfileId, faceLocked).copy(
+                activeProfileId = activeProfileId,
+                version = activeState.version,
+                preserveLockedRegions = faceLocked
+            )
+            saveWorkspaceFlags(policy)
+            runCatching {
+                workspaceRulesFile.parentFile?.mkdirs()
+                val rulesObj = JSONObject().apply {
+                    put("activeProfile", policy.activeProfileId.displayName)
+                    put("version", policy.version)
+                    put(
+                        "editableRules",
+                        JSONObject().apply {
+                            put("preserveLockedRegions", policy.preserveLockedRegions)
+                            put("requireExifOrientationFix", policy.requireExifOrientationFix)
+                            put("excludePersonalPhotosFromCodeExports", policy.excludePersonalPhotosFromCodeExports)
+                        }
+                    )
+                }
+                workspaceRulesFile.writeText(rulesObj.toString(2), Charsets.UTF_8)
+            }
+        }
+    }
+
+    private fun parseProfileId(raw: String): RestrictionProfileId? {
+        if (raw.isBlank()) return null
+        val norm = raw.trim().lowercase(Locale.ROOT)
+            .replace("á", "a")
+            .replace("é", "e")
+            .replace("í", "i")
+            .replace("ó", "o")
+            .replace("ú", "u")
+        return RestrictionProfileId.entries.firstOrNull { pid ->
+            val dispNorm = pid.displayName.lowercase(Locale.ROOT)
+                .replace("á", "a")
+                .replace("é", "e")
+                .replace("í", "i")
+                .replace("ó", "o")
+                .replace("ú", "u")
+            pid.name.equals(raw.trim(), ignoreCase = true) || dispNorm == norm
+        }
+    }
+
+    private fun loadWorkspaceFlagsOrDefault(
+        profileId: RestrictionProfileId,
+        preserveLockedDefault: Boolean
+    ): WorkspaceRulesPolicy {
+        if (!workspaceFlagsFile.isFile) {
+            return WorkspaceRulesPolicy(
+                activeProfileId = profileId,
+                preserveLockedRegions = preserveLockedDefault
+            )
+        }
+        return runCatching {
+            val obj = JSONObject(workspaceFlagsFile.readText(Charsets.UTF_8))
+            WorkspaceRulesPolicy(
+                activeProfileId = parseProfileId(obj.optString("activeProfileId")) ?: profileId,
+                version = obj.optInt("version", 1).coerceAtLeast(1),
+                preserveLockedRegions = obj.optBoolean("preserveLockedRegions", preserveLockedDefault),
+                requireExifOrientationFix = obj.optBoolean("requireExifOrientationFix", true),
+                excludePersonalPhotosFromCodeExports = obj.optBoolean("excludePersonalPhotosFromCodeExports", true)
+            )
+        }.getOrDefault(
+            WorkspaceRulesPolicy(
+                activeProfileId = profileId,
+                preserveLockedRegions = preserveLockedDefault
+            )
+        )
+    }
+
+    private fun saveWorkspaceFlags(policy: WorkspaceRulesPolicy) {
+        runCatching {
+            val obj = JSONObject().apply {
+                put("activeProfileId", policy.activeProfileId.name)
+                put("version", policy.version)
+                put("preserveLockedRegions", policy.preserveLockedRegions)
+                put("requireExifOrientationFix", policy.requireExifOrientationFix)
+                put("excludePersonalPhotosFromCodeExports", policy.excludePersonalPhotosFromCodeExports)
+            }
+            workspaceFlagsFile.writeText(obj.toString(2), Charsets.UTF_8)
+        }
     }
 
     private fun loadStateOrDefault(): Pair<RestrictionProfileId, Map<RestrictionProfileId, RestrictionProfileState>> {

@@ -72,7 +72,7 @@ class MnnGenerationAdapter(
         if (installedModels.isEmpty()) {
             missing += "Nenhum pacote SD 1.5 MNN completo em files/models/sd15/<id>/ (unet.mnn, clip_v2.mnn, vae_decoder.mnn, tokenizer.json, pos_emb.bin, token_emb.bin)"
         } else if (!tokenizerPresent) {
-            missing += "Tokenizador tokenizer.json / tokenizer.mtok ausente"
+            missing += "Tokenizador tokenizer.json ausente"
         }
 
         val missingImg2Img = if (supportsImg2Img) {
@@ -135,7 +135,7 @@ class MnnGenerationAdapter(
         }
 
         if (!modelStore.ensureTokenizerInModelDir(modelId)) {
-            val msg = "Falha ao preparar tokenizer.json / tokenizer.mtok em ${status.directory.absolutePath}"
+            val msg = "Falha ao preparar tokenizer.json em ${status.directory.absolutePath}"
             _backendState.value = BackendRuntimeState.ERROR
             AppDiagnosticsCenter.reportError(
                 title = "Falha ao preparar tokenizador MNN",
@@ -318,6 +318,9 @@ class MnnGenerationAdapter(
                     coroutineContext.ensureActive()
                     val line = reader.readLine() ?: break
                     when {
+                        line.isBlank() -> {
+                            currentEvent = ""
+                        }
                         line.startsWith("event:") -> {
                             currentEvent = line.substringAfter("event:").trim()
                         }
@@ -354,6 +357,7 @@ class MnnGenerationAdapter(
                                 }
                                 null -> Unit
                             }
+                            currentEvent = ""
                         }
                     }
                 }
@@ -446,14 +450,18 @@ class MnnGenerationAdapter(
 
         val finalBytes = if (
             request.mode == GenerationMode.INPAINT &&
-            !request.inputImagePath.isNullOrBlank() &&
+            (!request.inputImagePath.isNullOrBlank() || request.inputImageBase64.isNotBlank()) &&
             request.maskBase64.isNotBlank()
         ) {
             val maxDecodeEdge = maxOf(request.width, request.height, 1024)
-            val origBmp = GenerationRequestMapper.decodeOrientedBitmap(
-                File(request.inputImagePath),
-                maxEdge = maxDecodeEdge
-            )
+            val origFile = request.inputImagePath?.takeIf { it.isNotBlank() }?.let { File(it) }
+            val origBmp = if (origFile != null && origFile.isFile) {
+                GenerationRequestMapper.decodeOrientedBitmap(origFile, maxEdge = maxDecodeEdge)
+            } else {
+                val baseBytes = Base64.decode(request.inputImageBase64, Base64.DEFAULT)
+                BitmapFactory.decodeByteArray(baseBytes, 0, baseBytes.size)
+                    ?: throw IllegalStateException("Não foi possível decodificar imagem base para composição de inpaint.")
+            }
             val genBmp = BitmapFactory.decodeByteArray(rawDecodedBytes, 0, rawDecodedBytes.size)
             val maskBytes = Base64.decode(request.maskBase64, Base64.DEFAULT)
             val maskBmp = BitmapFactory.decodeByteArray(maskBytes, 0, maskBytes.size)

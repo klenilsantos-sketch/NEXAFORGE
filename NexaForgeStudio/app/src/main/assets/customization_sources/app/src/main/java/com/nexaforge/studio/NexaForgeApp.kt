@@ -4,6 +4,7 @@ import android.app.Application
 import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
 import com.nexaforge.studio.core.storage.PrivateImageStorage
 import com.nexaforge.studio.customization.PatchRepository
+import com.nexaforge.studio.customization.RestrictionsAccessGuard
 import com.nexaforge.studio.data.db.NexaDatabase
 import com.nexaforge.studio.data.preferences.AppPreferencesStore
 import com.nexaforge.studio.data.repository.ProjectRepository
@@ -13,6 +14,7 @@ import com.nexaforge.studio.domain.usecase.RunSelectionUseCase
 import com.nexaforge.studio.engine.core.MotorCentralGeracaoEdicao
 import com.nexaforge.studio.engine.generation.GenerationRequestMapper
 import com.nexaforge.studio.engine.generation.ImageGenerationEngine
+import com.nexaforge.studio.engine.generation.InpaintBlendUtils
 import com.nexaforge.studio.engine.generation.MnnGenerationAdapter
 import com.nexaforge.studio.engine.generation.MnnModelDownloader
 import com.nexaforge.studio.engine.generation.MnnModelStore
@@ -23,6 +25,7 @@ import com.nexaforge.studio.engine.segmentation.LocalEdgeMattingRefiner
 import com.nexaforge.studio.engine.segmentation.MlKitSegmentationEngine
 import com.nexaforge.studio.engine.segmentation.SegmentationRepository
 import com.nexaforge.studio.feature.vehicles.VehicleShowcaseRepository
+import com.nexaforge.studio.prompt.PromptWeightEditor
 
 class NexaForgeApp : Application() {
 
@@ -38,6 +41,11 @@ class NexaForgeApp : Application() {
     val preferencesStore: AppPreferencesStore by lazy { AppPreferencesStore(this) }
     val privateImageStorage: PrivateImageStorage by lazy { PrivateImageStorage(this) }
     val patchRepository: PatchRepository by lazy { PatchRepository(this) }
+    val restrictionsAccessGuard: RestrictionsAccessGuard by lazy {
+        RestrictionsAccessGuard(
+            historyFile = java.io.File(patchRepository.getWorkspaceRoot(), "restrictions_access_log.json")
+        )
+    }
     val vehicleShowcaseRepository: VehicleShowcaseRepository by lazy { VehicleShowcaseRepository(this) }
     val engineResourceManager: EngineResourceManager by lazy { EngineResourceManager() }
     val aiPipelineCoordinator: AiPipelineCoordinator by lazy {
@@ -147,6 +155,7 @@ class NexaForgeApp : Application() {
         super.onCreate()
         AppDiagnosticsCenter.init(this)
         AppDiagnosticsCenter.installUncaughtExceptionHandler()
+        motorCentral.getWorkspaceRulesPolicy()
         loadNativeBridge()
     }
 
@@ -154,9 +163,15 @@ class NexaForgeApp : Application() {
         try {
             System.loadLibrary("nexaforge_native")
             val abi = nativeAbiInfo()
+            PromptWeightEditor.nativePromptParser = { prompt -> nativeParseWeightedPrompt(prompt) }
+            InpaintBlendUtils.nativeChamferDistanceProvider = { pixels, width, height ->
+                nativeComputeChamferDistance(pixels, width, height)
+            }
             isNativeLoaded = true
             nativeStatusMessage = "Biblioteca nativa carregada ($abi)"
         } catch (error: UnsatisfiedLinkError) {
+            PromptWeightEditor.nativePromptParser = null
+            InpaintBlendUtils.nativeChamferDistanceProvider = null
             isNativeLoaded = false
             nativeStatusMessage = "Biblioteca nativa ausente: ${error.message ?: "UnsatisfiedLinkError"}"
             AppDiagnosticsCenter.reportError(

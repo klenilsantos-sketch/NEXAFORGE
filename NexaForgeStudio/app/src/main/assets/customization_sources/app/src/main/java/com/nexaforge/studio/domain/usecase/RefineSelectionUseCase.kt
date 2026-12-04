@@ -17,13 +17,15 @@ class RefineSelectionUseCase(
 ) {
     suspend fun execute(
         project: ProjectRecord,
-        currentPackage: SelectionPackage
+        currentPackage: SelectionPackage,
+        options: com.nexaforge.studio.engine.segmentation.MaskRefinementOptions =
+            com.nexaforge.studio.engine.segmentation.MaskRefinementOptions()
     ): Result<MaskRefinementReport> = runCatching {
         resourceManager.withHeavyEngine(
             engineId = ENGINE_ID,
             onUnload = { segmentationRepository.unloadRefiner() }
         ) {
-            segmentationRepository.refineSelectionWithIa2(project, currentPackage)
+            segmentationRepository.refineSelectionWithIa2(project, currentPackage, options)
         }
     }
 

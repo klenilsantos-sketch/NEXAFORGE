@@ -58,13 +58,10 @@ class MnnModelStore(
     }
 
     fun isTokenizerAssetPresent(): Boolean {
-        if (hasBundledTokenizerJsonAsset() || hasBundledMtokAsset()) return true
+        if (hasBundledTokenizerJsonAsset()) return true
         val root = getModelsRootDir()
         return root.listFiles()?.any { dir ->
-            dir.isDirectory && (
-                isValidTokenizerJson(File(dir, "tokenizer.json")) ||
-                    isNonEmptyFile(File(dir, "tokenizer.mtok"))
-                )
+            dir.isDirectory && isValidTokenizerJson(File(dir, "tokenizer.json"))
         } ?: false
     }
 
@@ -120,7 +117,7 @@ class MnnModelStore(
         validateMnnWithOptionalExternalWeight(dir, "unet.mnn", missing)
         validateMnnWithOptionalExternalWeight(dir, "vae_decoder.mnn", missing)
 
-        // libstable_diffusion_core.so (xororz/local-dream) exige clip_v2.mnn + pos_emb.bin + token_emb.bin + tokenizer.json
+        // libstable_diffusion_core.so (xororz/local-dream / MagicWX) exige clip_v2.mnn + pos_emb.bin + token_emb.bin + tokenizer.json
         val hasClipV2 = isNonEmptyFile(File(dir, "clip_v2.mnn"))
         val hasLegacyClip = isNonEmptyFile(File(dir, "clip.mnn")) ||
             isNonEmptyFile(File(dir, "clip_skip_1.mnn")) ||
@@ -128,7 +125,9 @@ class MnnModelStore(
 
         if (hasClipV2) {
             validateExternalWeightIfStub(dir, "clip_v2.mnn", missing)
-        } else if (!hasLegacyClip) {
+        } else if (hasLegacyClip) {
+            missing += "clip_v2.mnn (obrigatório para SD 1.5 CPU; encontrado apenas legado)"
+        } else {
             missing += "clip_v2.mnn"
         }
 
@@ -177,7 +176,7 @@ class MnnModelStore(
             }
         }
 
-        return isValidTokenizerJson(jsonTarget) || isNonEmptyFile(mtokTarget)
+        return isValidTokenizerJson(jsonTarget)
     }
 
     private fun validateTokenizerPresence(

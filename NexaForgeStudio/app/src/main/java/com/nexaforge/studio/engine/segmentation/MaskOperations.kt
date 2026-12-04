@@ -19,6 +19,13 @@ data class MaskRefinementMetrics(
     val holesClosedCount: Int
 )
 
+data class MaskRefinementOptions(
+    val edgeFeatherRadius: Int = 1,
+    val closeHoles: Boolean = true,
+    val cleanIsolatedNoise: Boolean = true,
+    val suppressLockedBleed: Boolean = true
+)
+
 /**
  * Operações puras e determinísticas sobre buffers alfa [0..255] de máscaras.
  * Testável em JVM sem dependência de android.graphics.Bitmap.
@@ -189,6 +196,80 @@ object MaskOperations {
     }
 
     /**
+     * Subtrai obrigatoriamente qualquer pixel pertencente a regiões bloqueadas/não-editáveis,
+     * aplicando margem opcional de segurança (`safetyMarginPx`) para evitar vazamento nas bordas.
+     * Retorna Pair(alfaLimpo, quantidadeDePixelsProtegidos).
+     */
+    fun subtractLockedMasks(
+        alpha: IntArray,
+        lockedAlphas: List<IntArray>,
+        safetyMarginPx: Int = 1,
+        width: Int,
+        height: Int
+    ): Pair<IntArray, Int> {
+        require(alpha.size == width * height) {
+            "Tamanho do buffer alfa incompatível com ${width}x${height}."
+        }
+        if (lockedAlphas.isEmpty() || width <= 0 || height <= 0) {
+            return alpha.copyOf() to 0
+        }
+        val total = width * height
+        val baseLocked = BooleanArray(total)
+        for (locked in lockedAlphas) {
+            require(locked.size == total) {
+                "Máscara bloqueada (${locked.size}) incompatível com ${width}x${height}."
+            }
+            for (i in 0 until total) {
+                if (locked[i] >= 128) {
+                    baseLocked[i] = true
+                }
+            }
+        }
+
+        val effectiveLocked = if (safetyMarginPx > 0) {
+            val r = safetyMarginPx.coerceIn(1, 6)
+            val expanded = BooleanArray(total)
+            for (y in 0 until height) {
+                val y0 = max(0, y - r)
+                val y1 = min(height - 1, y + r)
+                val row = y * width
+                for (x in 0 until width) {
+                    if (baseLocked[row + x]) {
+                        expanded[row + x] = true
+                        continue
+                    }
+                    val x0 = max(0, x - r)
+                    val x1 = min(width - 1, x + r)
+                    var hit = false
+                    outer@ for (ky in y0..y1) {
+                        val kRow = ky * width
+                        for (kx in x0..x1) {
+                            if (baseLocked[kRow + kx]) {
+                                hit = true
+                                break@outer
+                            }
+                        }
+                    }
+                    expanded[row + x] = hit
+                }
+            }
+            expanded
+        } else {
+            baseLocked
+        }
+
+        val out = alpha.copyOf()
+        var preventedCount = 0
+        for (i in 0 until total) {
+            if (effectiveLocked[i] && out[i] > 0) {
+                if (out[i] >= 12) preventedCount++
+                out[i] = 0
+            }
+        }
+        return out to preventedCount
+    }
+
+    /**
      * Refinador local de bordas e buracos (IA 2 matting leve):
      * 1. Fechamento morfológico de pequenos buracos internos e eliminação de ruído isolado.
      * 2. Filtro bilateral guiado pela luminância da imagem original nas bordas incertas.
@@ -197,7 +278,8 @@ object MaskOperations {
         alpha: IntArray,
         luminance: IntArray,
         width: Int,
-        height: Int
+        height: Int,
+        options: MaskRefinementOptions = MaskRefinementOptions()
     ): MaskRefinementMetrics {
         require(alpha.size == width * height && luminance.size == width * height) {
             "Dimensões incompatíveis entre máscara e luminância."
@@ -212,70 +294,77 @@ object MaskOperations {
         // Etapa 1: fechamento de buracos pontuais e limpeza de pixels isolados em janela 3x3
         val cleaned = alpha.copyOf()
         var holesClosed = 0
-        for (y in 1 until height - 1) {
-            val row = y * width
-            for (x in 1 until width - 1) {
-                val center = alpha[row + x]
-                var fgNeighbors = 0
-                var neighborSum = 0
-                for (dy in -1..1) {
-                    val kRow = (y + dy) * width
-                    for (dx in -1..1) {
-                        if (dx == 0 && dy == 0) continue
-                        val n = alpha[kRow + x + dx]
-                        neighborSum += n
-                        if (n >= 160) fgNeighbors++
+        if (options.closeHoles || options.cleanIsolatedNoise) {
+            for (y in 1 until height - 1) {
+                val row = y * width
+                for (x in 1 until width - 1) {
+                    val center = alpha[row + x]
+                    var fgNeighbors = 0
+                    var neighborSum = 0
+                    for (dy in -1..1) {
+                        val kRow = (y + dy) * width
+                        for (dx in -1..1) {
+                            if (dx == 0 && dy == 0) continue
+                            val n = alpha[kRow + x + dx]
+                            neighborSum += n
+                            if (n >= 160) fgNeighbors++
+                        }
                     }
-                }
-                if (center < 96 && fgNeighbors >= 6) {
-                    // Buraco interno cercado por primeiro plano
-                    cleaned[row + x] = (neighborSum / 8).coerceIn(180, 255)
-                    holesClosed++
-                } else if (center >= 160 && fgNeighbors <= 1) {
-                    // Ilha isolada no fundo
-                    cleaned[row + x] = (neighborSum / 8).coerceIn(0, 48)
+                    if (options.closeHoles && center < 96 && fgNeighbors >= 6) {
+                        // Buraco interno cercado por primeiro plano
+                        cleaned[row + x] = (neighborSum / 8).coerceIn(180, 255)
+                        holesClosed++
+                    } else if (options.cleanIsolatedNoise && center >= 160 && fgNeighbors <= 1) {
+                        // Ilha isolada no fundo
+                        cleaned[row + x] = (neighborSum / 8).coerceIn(0, 48)
+                    }
                 }
             }
         }
 
         // Etapa 2: suavização bilateral guiada por luminância somente na faixa de borda ou variação
-        val refined = cleaned.copyOf()
-        val sigmaColor = 32.0
-        val twoSigma2 = 2.0 * sigmaColor * sigmaColor
+        val passes = options.edgeFeatherRadius.coerceIn(0, 4)
+        var current = cleaned.copyOf()
+        if (passes > 0) {
+            val sigmaColor = 32.0
+            val twoSigma2 = 2.0 * sigmaColor * sigmaColor
+            repeat(passes) {
+                val nextPass = current.copyOf()
+                for (y in 1 until height - 1) {
+                    val row = y * width
+                    for (x in 1 until width - 1) {
+                        val cAlpha = current[row + x]
+                        val isBorder = cAlpha in 12..243 || hasAlphaTransition(current, width, x, y)
+                        if (!isBorder) continue
 
-        for (y in 1 until height - 1) {
-            val row = y * width
-            for (x in 1 until width - 1) {
-                val cAlpha = cleaned[row + x]
-                // Evitar borrar interior sólido ou fundo distante
-                val isBorder = cAlpha in 12..243 || hasAlphaTransition(cleaned, width, x, y)
-                if (!isBorder) continue
-
-                val cLum = luminance[row + x]
-                var weightedSum = 0.0
-                var weightTotal = 0.0
-                for (dy in -1..1) {
-                    val kRow = (y + dy) * width
-                    for (dx in -1..1) {
-                        val lumDiff = abs(luminance[kRow + x + dx] - cLum).toDouble()
-                        val w = exp(-(lumDiff * lumDiff) / twoSigma2)
-                        weightedSum += cleaned[kRow + x + dx] * w
-                        weightTotal += w
+                        val cLum = luminance[row + x]
+                        var weightedSum = 0.0
+                        var weightTotal = 0.0
+                        for (dy in -1..1) {
+                            val kRow = (y + dy) * width
+                            for (dx in -1..1) {
+                                val lumDiff = abs(luminance[kRow + x + dx] - cLum).toDouble()
+                                val w = exp(-(lumDiff * lumDiff) / twoSigma2)
+                                weightedSum += current[kRow + x + dx] * w
+                                weightTotal += w
+                            }
+                        }
+                        nextPass[row + x] = (weightedSum / max(1e-5, weightTotal)).roundToInt().coerceIn(0, 255)
                     }
                 }
-                refined[row + x] = (weightedSum / max(1e-5, weightTotal)).roundToInt().coerceIn(0, 255)
+                current = nextPass
             }
         }
 
         var changedPixels = 0
         for (i in alpha.indices) {
-            if (abs(refined[i] - alpha[i]) >= 8) changedPixels++
+            if (abs(current[i] - alpha[i]) >= 8) changedPixels++
         }
 
         return MaskRefinementMetrics(
-            refinedAlpha = refined,
+            refinedAlpha = current,
             coverageBefore = coverageBefore,
-            coverageAfter = computeCoverageFraction(refined),
+            coverageAfter = computeCoverageFraction(current),
             changedPixelsCount = changedPixels,
             holesClosedCount = holesClosed
         )

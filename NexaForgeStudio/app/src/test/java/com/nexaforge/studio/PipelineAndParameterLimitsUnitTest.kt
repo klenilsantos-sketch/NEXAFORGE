@@ -10,6 +10,8 @@ import com.nexaforge.studio.domain.model.GenerationResult
 import com.nexaforge.studio.domain.model.LoadResult
 import com.nexaforge.studio.domain.model.LocalDreamWireProtocol
 import com.nexaforge.studio.domain.model.PreservedVsEditedComparison
+import com.nexaforge.studio.domain.model.RegionCategory
+import com.nexaforge.studio.domain.model.RegionMask
 import com.nexaforge.studio.domain.model.SelectionPackage
 import com.nexaforge.studio.domain.usecase.GenerateImageUseCase
 import com.nexaforge.studio.domain.usecase.RunSelectionUseCase
@@ -176,8 +178,54 @@ class PipelineAndParameterLimitsUnitTest {
         assertTrue("Geração deve ser bloqueada se seleção não foi aprovada", blockedUnapproved)
         assertFalse("Motor de geração não pode rodar antes da aprovação", fakeEngine.generateCalled)
 
-        // Com seleção aprovada e parâmetros válidos: descarrega IA 1 e executa geração
-        val approvedSelection = unapprovedSelection.copy(approved = true)
+        // Flag booleana sem selo SHA-256 também deve ser bloqueada pela aprovação segura
+        var blockedFakeApproval = false
+        try {
+            useCase.execute(
+                GenerationRequest(
+                    mode = GenerationMode.INPAINT,
+                    promptPositive = "portrait",
+                    inputImageBase64 = "QUJD",
+                    maskBase64 = "WFla",
+                    selection = unapprovedSelection.copy(approved = true),
+                    width = 256,
+                    height = 256,
+                    steps = 8
+                )
+            )
+        } catch (_: IllegalArgumentException) {
+            blockedFakeApproval = true
+        }
+        assertTrue("Aprovação sem selo SHA-256 deve ser bloqueada", blockedFakeApproval)
+        assertFalse("Motor de geração não pode rodar com aprovação sem selo", fakeEngine.generateCalled)
+
+        // INPAINT com seleção contendo apenas máscaras travadas deve falhar no coordenador
+        val lockedOnlySelection = unapprovedSelection.copy(
+            masks = listOf(
+                RegionMask(
+                    regionId = "face",
+                    label = "Rosto",
+                    category = RegionCategory.FACE,
+                    maskPath = "/tmp/missing_face.png",
+                    width = 256,
+                    height = 256,
+                    confidence = 0.9f,
+                    coverageFraction = 0.2f,
+                    editable = true,
+                    locked = true
+                )
+            )
+        ).withSafeApproval(includeDiskFileHashes = false)
+        var blockedAllLocked = false
+        try {
+            coordinator.assertSelectionApprovedForGeneration(lockedOnlySelection, GenerationMode.INPAINT)
+        } catch (_: IllegalArgumentException) {
+            blockedAllLocked = true
+        }
+        assertTrue("INPAINT sem nenhuma máscara desbloqueada deve ser bloqueado", blockedAllLocked)
+
+        // Com seleção aprovada com selo seguro e parâmetros válidos: descarrega IA 1 e executa geração
+        val approvedSelection = unapprovedSelection.withSafeApproval(includeDiskFileHashes = false)
         val res = useCase.execute(
             GenerationRequest(
                 mode = GenerationMode.INPAINT,

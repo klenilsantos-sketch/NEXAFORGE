@@ -1,79 +1,55 @@
-
-name: Compilar APK NexaForge
+name: Gerar APK
 
 on:
-  workflow_dispatch:
+  workflow_dispatch:      # permite rodar pelo botão "Run workflow"
   push:
-    paths:
-      - "NexaForgeStudio/**"
-      - ".github/workflows/main.yml"
-
-permissions:
-  contents: read
+    branches: [ main ]
 
 jobs:
   build:
-    name: Gerar APK Android
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: NexaForgeStudio
 
     steps:
-      - name: Baixar codigo do repositorio
+      - name: Baixar o código
         uses: actions/checkout@v4
 
-      - name: Configurar Java 17
+      - name: Instalar Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: 17
 
-      - name: Configurar Android SDK
+      - name: Instalar Android SDK
         uses: android-actions/setup-android@v3
-        with:
-          packages: |
-            platform-tools
-            platforms;android-35
-            build-tools;35.0.0
-            cmake;3.22.1
-            ndk;27.0.12077973
 
-      - name: Preparar Gradle
+      - name: Instalar NDK e CMake
+        run: |
+          sdkmanager "ndk;27.0.12077973" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Instalar Rust (alvo Android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Baixar dependências C++
+        run: |
+          chmod +x scripts/fetch_native_deps.sh
+          ./scripts/fetch_native_deps.sh
+
+      - name: Cache do Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Verificar estrutura do NexaForge
-        working-directory: NexaForgeStudio
+      - name: Compilar APK (debug)
         run: |
-          echo "Verificando estrutura do projeto..."
-
-          test -f settings.gradle.kts
-          test -f build.gradle.kts
-          test -f app/build.gradle.kts
-          test -f gradle/wrapper/gradle-wrapper.properties
-          test -f gradlew
-          test -f app/src/main/cpp/CMakeLists.txt
-
-          echo "Verificando bibliotecas nativas ARM64..."
-          test -f app/src/main/jniLibs/arm64-v8a/libMNN.so
-          test -f app/src/main/jniLibs/arm64-v8a/libstable_diffusion_core.so
-
           chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace
 
-          echo "Estrutura e bibliotecas verificadas."
-
-      - name: Compilar APK Debug
-        working-directory: NexaForgeStudio
-        run: |
-          ./gradlew --no-daemon --stacktrace :app:assembleDebug
-
-      - name: Verificar APK gerado
-        run: |
-          find NexaForgeStudio/app/build/outputs/apk/debug \
-            -type f -name "*.apk" -print
-
-      - name: Disponibilizar APK para download
+      - name: Guardar o APK
         uses: actions/upload-artifact@v4
         with:
-          name: NexaForge-APK-Debug
+          name: NexaForge-APK
           path: NexaForgeStudio/app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-          retention-days: 7

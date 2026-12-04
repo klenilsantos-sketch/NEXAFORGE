@@ -34,6 +34,7 @@ import com.nexaforge.studio.feature.vehicles.VehicleDetailsScreen
 import com.nexaforge.studio.feature.vehicles.VehicleHomeScreen
 import com.nexaforge.studio.feature.vehicles.VehicleSettingsScreen
 import com.nexaforge.studio.feature.vehicles.VehicleShowcaseViewModel
+import com.nexaforge.studio.ui.components.GlobalDiagnosticsHost
 import com.nexaforge.studio.ui.components.NexaBottomBar
 import com.nexaforge.studio.ui.components.StoreBottomBar
 
@@ -349,7 +350,8 @@ fun AppNavHost(
                     onLoadBackend = generationViewModel::loadSelectedBackend,
                     onUnloadBackend = generationViewModel::unloadBackend,
                     onGenerate = generationViewModel::generate,
-                    onRunSecondAiPass = generationViewModel::runSecondAiPass,
+                    onRunSecondAiPass = { generationViewModel.runSecondAiPass(forceSecondPass = false) },
+                    onForceSecondAiPass = { generationViewModel.runSecondAiPass(forceSecondPass = true) },
                     onCancelGeneration = generationViewModel::cancelGeneration,
                     onRefreshCapabilities = generationViewModel::refreshCapabilities,
                     onNavigateBack = { navController.popBackStack() },
@@ -425,6 +427,8 @@ fun AppNavHost(
                 onUnauthorized = returnToCommercialStore
             ) {
                 SettingsBackupsScreen(
+                    projects = projects,
+                    preferences = preferences,
                     onNavigateBack = { navController.popBackStack() }
                 )
             }
@@ -441,6 +445,9 @@ fun AppNavHost(
                     onSearchQueryChange = customizationViewModel::updateSearchQuery,
                     onSelectFile = customizationViewModel::selectCatalogFile,
                     onEditorContentChange = customizationViewModel::updateEditorContent,
+                    onClearEditorContent = customizationViewModel::clearEditorContent,
+                    onPasteEditorContent = customizationViewModel::pasteEditorContent,
+                    onUndoEditorEdit = customizationViewModel::undoEditorEdit,
                     onAuthorChange = customizationViewModel::updateAuthorInput,
                     onReasonChange = customizationViewModel::updateReasonInput,
                     onSaveDraft = customizationViewModel::saveDraftOnly,
@@ -456,12 +463,15 @@ fun AppNavHost(
                     onSwitchRestrictionProfile = customizationViewModel::switchRestrictionProfile,
                     onUpdateRestrictionRule = customizationViewModel::updateRestrictionRule,
                     onAddCustomRestrictionRule = customizationViewModel::addCustomRestrictionRule,
+                    onDeleteCustomRestrictionRule = customizationViewModel::deleteCustomRestrictionRule,
                     onResetRestrictionProfile = customizationViewModel::resetRestrictionProfile,
                     onNavigateBack = { navController.popBackStack() }
                 )
             }
         }
     }
+
+    GlobalDiagnosticsHost()
 }
 
 @Composable

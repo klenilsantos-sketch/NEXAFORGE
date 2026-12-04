@@ -46,6 +46,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.nexaforge.studio.engine.generation.DownloadableModelSpec
+import com.nexaforge.studio.engine.orchestration.Ia2Decision
 import com.nexaforge.studio.domain.model.BackendRuntimeState
 import com.nexaforge.studio.domain.model.GenerationMode
 import com.nexaforge.studio.domain.model.QualityProfilePreset
@@ -79,6 +80,7 @@ fun GenerationScreen(
     onUnloadBackend: () -> Unit,
     onGenerate: () -> Unit,
     onRunSecondAiPass: () -> Unit,
+    onForceSecondAiPass: () -> Unit = {},
     onCancelGeneration: () -> Unit,
     onRefreshCapabilities: () -> Unit,
     onNavigateBack: () -> Unit,
@@ -635,16 +637,19 @@ fun GenerationScreen(
                 OutlinedCard(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(12.dp)) {
                         Text(
-                            text = if (uiState.secondPassBitmap != null) {
-                                "2ª IA concluída com os mesmos prompts (${uiState.secondPassModelId ?: "-"} • ${uiState.secondPassDurationMillis ?: 0} ms)"
-                            } else {
-                                "Deseja passar a imagem gerada para Outra IA (com os mesmos prompts)?"
+                            text = when (uiState.secondPassDecision) {
+                                Ia2Decision.APPROVED_AS_IS ->
+                                    "2ª IA: Resultado da 1ª IA aprovado sem alterações (${uiState.secondPassModelId ?: "-"})"
+                                Ia2Decision.REFINED_WITH_LOCAL_MODEL ->
+                                    "2ª IA: Refinamento local concluído (${uiState.secondPassModelId ?: "-"} • ${uiState.secondPassDurationMillis ?: 0} ms)"
+                                null ->
+                                    "Avaliar resultado na 2ª IA (original + 1ª saída + prompts + máscaras)?"
                             },
                             style = MaterialTheme.typography.titleSmall
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Descarrega completamente a 1ª IA da RAM e executa nova passagem neural real mantendo o mesmo prompt positivo e negativo.",
+                            text = "Mede contraste, nitidez Laplaciana e áreas preservadas. Se estiver adequado, aprova sem alterações desnecessárias; se precisar melhorar, descarrega a 1ª IA da RAM e executa uma 2ª passagem neural real.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -657,7 +662,20 @@ fun GenerationScreen(
                             onClick = onRunSecondAiPass,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(if (uiState.secondPassBitmap != null) "Refazer na 2ª IA" else "Passar para 2ª IA (Mesmos prompts)")
+                            Text(
+                                if (uiState.secondPassDecision == null) {
+                                    "Avaliar e Refinar na 2ª IA (se necessário)"
+                                } else {
+                                    "Reavaliar na 2ª IA"
+                                }
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = onForceSecondAiPass,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Forçar 2ª passagem neural local (${uiState.selectedModelId})")
                         }
                     }
                 }

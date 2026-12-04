@@ -3,6 +3,7 @@ package com.nexaforge.studio.feature.customization
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
 import com.nexaforge.studio.customization.CatalogFileEntry
 import com.nexaforge.studio.customization.ChangeLifecycleStatus
 import com.nexaforge.studio.customization.CodeChangeValidator
@@ -14,10 +15,10 @@ import com.nexaforge.studio.customization.SourceModule
 import com.nexaforge.studio.customization.ValidationReport
 import com.nexaforge.studio.customization.WorkspaceFileSnapshot
 import com.nexaforge.studio.data.repository.ProjectRepository
-import com.nexaforge.studio.restrictions.RestrictionProfileId
-import com.nexaforge.studio.restrictions.RestrictionsManager
-import com.nexaforge.studio.restrictions.RestrictionsSnapshot
-import com.nexaforge.studio.restrictions.RuleScope
+import com.nexaforge.studio.engine.core.MotorCentralGeracaoEdicao
+import com.nexaforge.studio.engine.core.RestrictionProfileId
+import com.nexaforge.studio.engine.core.RestrictionsSnapshot
+import com.nexaforge.studio.engine.core.RuleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -28,11 +29,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 data class CustomizationUiState(
-    val selectedModule: SourceModule = SourceModule.KOTLIN_UI,
+    val selectedModule: SourceModule = SourceModule.MOTOR,
     val searchQuery: String = "",
     val catalogEntries: List<CatalogFileEntry> = emptyList(),
     val selectedSnapshot: WorkspaceFileSnapshot? = null,
     val editorContent: String = "",
+    val canUndoEditor: Boolean = false,
     val authorInput: String = "usuario_local",
     val reasonInput: String = "",
     val diffStats: DiffStats? = null,
@@ -53,23 +55,24 @@ data class CustomizationUiState(
 class CustomizationViewModel(
     private val patchRepository: PatchRepository,
     private val projectRepository: ProjectRepository,
-    private val restrictionsManager: RestrictionsManager
+    private val motorCentral: MotorCentralGeracaoEdicao
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(CustomizationUiState())
     val uiState: StateFlow<CustomizationUiState> = _uiState.asStateFlow()
+    private val editorUndoStack = ArrayDeque<String>()
 
     init {
         viewModelScope.launch {
             val prefs = runCatching { projectRepository.preferencesFlow.first() }.getOrNull()
-            val restrictions = withContext(Dispatchers.IO) { restrictionsManager.getSnapshot() }
+            val restrictions = withContext(Dispatchers.IO) { motorCentral.getSnapshot() }
             _uiState.update {
                 it.copy(
                     excludePersonalPhotosFromExports = prefs?.excludePersonalPhotosFromCodeExports ?: true,
                     restrictionsSnapshot = restrictions
                 )
             }
-            refreshCatalogAndSelectInitial(SourceModule.KOTLIN_UI)
+            refreshCatalogAndSelectInitial(SourceModule.MOTOR)
         }
     }
 
@@ -101,6 +104,38 @@ class CustomizationViewModel(
     }
 
     fun updateEditorContent(newContent: String) {
+        val current = _uiState.value.editorContent
+        if (newContent == current) return
+        if (editorUndoStack.lastOrNull() != current) {
+            if (editorUndoStack.size >= 25) editorUndoStack.removeFirst()
+            editorUndoStack.addLast(current)
+        }
+        applyEditorContentInternal(newContent, statusNotice = null)
+    }
+
+    fun clearEditorContent() {
+        val current = _uiState.value.editorContent
+        if (current.isEmpty()) return
+        if (editorUndoStack.size >= 25) editorUndoStack.removeFirst()
+        editorUndoStack.addLast(current)
+        applyEditorContentInternal("", statusNotice = "Conteúdo do editor limpo (use 'Desfazer' para restaurar).")
+    }
+
+    fun pasteEditorContent(pasted: String) {
+        val current = _uiState.value.editorContent
+        if (pasted == current) return
+        if (editorUndoStack.size >= 25) editorUndoStack.removeFirst()
+        editorUndoStack.addLast(current)
+        applyEditorContentInternal(pasted, statusNotice = "Conteúdo colado no editor.")
+    }
+
+    fun undoEditorEdit() {
+        if (editorUndoStack.isEmpty()) return
+        val previous = editorUndoStack.removeLast()
+        applyEditorContentInternal(previous, statusNotice = "Alteração no editor desfeita.")
+    }
+
+    private fun applyEditorContentInternal(newContent: String, statusNotice: String?) {
         _uiState.update { state ->
             val snapshot = state.selectedSnapshot
             val diff = if (snapshot != null && state.showDiff) {
@@ -110,8 +145,10 @@ class CustomizationViewModel(
             }
             state.copy(
                 editorContent = newContent,
+                canUndoEditor = editorUndoStack.isNotEmpty(),
                 diffStats = diff,
-                validationReport = null
+                validationReport = null,
+                statusMessage = statusNotice ?: state.statusMessage
             )
         }
     }
@@ -179,7 +216,15 @@ class CustomizationViewModel(
                     "Validado com sucesso. Pronto para aplicar com backup automático."
                 }
             } else {
-                "Validação reprovada: ${report.errors.joinToString(" | ")}"
+                val errText = report.errors.joinToString(" | ")
+                AppDiagnosticsCenter.reportRuleBlock(
+                    title = "Validação de código reprovada em '$path'",
+                    whereHappened = "CustomizationViewModel.validateCurrentDraft -> CodeChangeValidator",
+                    moment = "Validação estática do arquivo editado '$path'",
+                    blockingReason = errText,
+                    triggeringCall = "CustomizationViewModel.validateCurrentDraft(path=$path)"
+                )
+                "Validação reprovada: $errText"
             }
             _uiState.update {
                 it.copy(
@@ -203,6 +248,15 @@ class CustomizationViewModel(
                     newContent = current.editorContent,
                     author = current.authorInput,
                     reason = current.reasonInput
+                )
+            }
+            if (!result.accepted) {
+                AppDiagnosticsCenter.reportRuleBlock(
+                    title = "Aplicação de alteração bloqueada em '$path'",
+                    whereHappened = "CustomizationViewModel.applyCurrentWithBackup -> PatchRepository.applyChange",
+                    moment = "Aplicação com backup automático em '$path'",
+                    blockingReason = result.message,
+                    triggeringCall = "CustomizationViewModel.applyCurrentWithBackup(path=$path, author=${current.authorInput})"
                 )
             }
             loadFileIntoEditor(
@@ -241,6 +295,15 @@ class CustomizationViewModel(
                         return@onSuccess
                     }
                 }
+                if (!applyRes.accepted) {
+                    AppDiagnosticsCenter.reportRuleBlock(
+                        title = "Criação de arquivo/função recusada",
+                        whereHappened = "CustomizationViewModel.createNewFileOrFunction -> PatchRepository.createNewCustomFile",
+                        moment = "Criação de código personalizado em '$relativePath'",
+                        blockingReason = applyRes.message,
+                        triggeringCall = "CustomizationViewModel.createNewFileOrFunction(path=$relativePath)"
+                    )
+                }
                 _uiState.update {
                     it.copy(
                         isBusy = false,
@@ -249,8 +312,17 @@ class CustomizationViewModel(
                     )
                 }
             }.onFailure { err ->
+                val msg = err.message ?: "Falha ao criar arquivo."
+                AppDiagnosticsCenter.reportError(
+                    title = "Erro ao criar arquivo/função personalizada",
+                    whereHappened = "CustomizationViewModel.createNewFileOrFunction",
+                    moment = "Criação em '$relativePath'",
+                    whatCaused = msg,
+                    triggeringCall = "CustomizationViewModel.createNewFileOrFunction(path=$relativePath)",
+                    throwable = err
+                )
                 _uiState.update {
-                    it.copy(isBusy = false, statusMessage = err.message ?: "Falha ao criar arquivo.")
+                    it.copy(isBusy = false, statusMessage = msg)
                 }
             }
         }
@@ -267,6 +339,13 @@ class CustomizationViewModel(
             if (deleted) {
                 refreshCatalogAndSelectInitial(current.selectedModule, msg)
             } else {
+                AppDiagnosticsCenter.reportRuleBlock(
+                    title = "Exclusão bloqueada por segurança em '$path'",
+                    whereHappened = "CustomizationViewModel.deleteSelectedIfSafe -> PatchRepository.safeDeleteFile",
+                    moment = "Tentativa de excluir '$path'",
+                    blockingReason = msg,
+                    triggeringCall = "CustomizationViewModel.deleteSelectedIfSafe(path=$path)"
+                )
                 _uiState.update { it.copy(isBusy = false, statusMessage = msg) }
             }
         }
@@ -287,7 +366,16 @@ class CustomizationViewModel(
                     _uiState.update { it.copy(isBusy = false, statusMessage = applyRes.message) }
                 }
             }.onFailure { err ->
-                _uiState.update { it.copy(isBusy = false, statusMessage = err.message ?: "Falha no rollback.") }
+                val msg = err.message ?: "Falha no rollback."
+                AppDiagnosticsCenter.reportError(
+                    title = "Falha ao restaurar backup de código",
+                    whereHappened = "CustomizationViewModel.rollbackBackup -> PatchRepository.rollbackToBackup",
+                    moment = "Rollback para snapshot '$backupId'",
+                    whatCaused = msg,
+                    triggeringCall = "CustomizationViewModel.rollbackBackup(backupId=$backupId)",
+                    throwable = err
+                )
+                _uiState.update { it.copy(isBusy = false, statusMessage = msg) }
             }
         }
     }
@@ -303,7 +391,16 @@ class CustomizationViewModel(
             res.onSuccess { applyRes ->
                 loadFileIntoEditor(path, statusNotice = "Baseline restaurado: ${applyRes.message}")
             }.onFailure { err ->
-                _uiState.update { it.copy(isBusy = false, statusMessage = err.message ?: "Falha ao restaurar baseline.") }
+                val msg = err.message ?: "Falha ao restaurar baseline."
+                AppDiagnosticsCenter.reportError(
+                    title = "Falha ao restaurar baseline original",
+                    whereHappened = "CustomizationViewModel.rollbackSelectedToBaseline -> PatchRepository.rollbackToBaseline",
+                    moment = "Restauração do arquivo '$path'",
+                    whatCaused = msg,
+                    triggeringCall = "CustomizationViewModel.rollbackSelectedToBaseline(path=$path)",
+                    throwable = err
+                )
+                _uiState.update { it.copy(isBusy = false, statusMessage = msg) }
             }
         }
     }
@@ -323,6 +420,15 @@ class CustomizationViewModel(
                     patchNote = note,
                     author = current.authorInput,
                     excludePersonalPhotos = excludePhotos
+                )
+            }
+            if (!res.success) {
+                AppDiagnosticsCenter.reportRuleBlock(
+                    title = "Exportação de patch bloqueada",
+                    whereHappened = "CustomizationViewModel.exportPatchForSelected -> PatchRepository.exportPatchBundle",
+                    moment = "Exportação JSON para '$path'",
+                    blockingReason = res.message,
+                    triggeringCall = "CustomizationViewModel.exportPatchForSelected(path=$path)"
                 )
             }
             _uiState.update {
@@ -358,6 +464,15 @@ class CustomizationViewModel(
                     loadFileIntoEditor(entry.relativePath, statusNotice = res.message)
                     return@launch
                 }
+            }
+            if (!res.success) {
+                AppDiagnosticsCenter.reportRuleBlock(
+                    title = "Importação de patch JSON recusada",
+                    whereHappened = "CustomizationViewModel.importPatchJson -> PatchRepository.importPatchBundle",
+                    moment = "Importação e validação de patch JSON",
+                    blockingReason = res.message,
+                    triggeringCall = "CustomizationViewModel.importPatchJson()"
+                )
             }
             _uiState.update { it.copy(isBusy = false, statusMessage = res.message) }
         }
@@ -398,6 +513,7 @@ class CustomizationViewModel(
             Triple(snap, history, backups)
         }
         val snap = bundle.first
+        editorUndoStack.clear()
         val diff = if (_uiState.value.showDiff) {
             CodeChangeValidator.buildUnifiedDiff(snap.activeContent, snap.draftContent)
         } else {
@@ -408,6 +524,7 @@ class CustomizationViewModel(
                 isBusy = false,
                 selectedSnapshot = snap,
                 editorContent = snap.draftContent,
+                canUndoEditor = false,
                 diffStats = diff,
                 validationReport = validationOverride,
                 versionHistory = bundle.second,
@@ -421,8 +538,8 @@ class CustomizationViewModel(
         val author = _uiState.value.authorInput
         viewModelScope.launch {
             val (res, snapshot) = withContext(Dispatchers.IO) {
-                val r = restrictionsManager.switchActiveProfile(profileId, author)
-                r to restrictionsManager.getSnapshot()
+                val r = motorCentral.switchActiveProfile(profileId, author)
+                r to motorCentral.getSnapshot()
             }
             _uiState.update {
                 it.copy(
@@ -445,7 +562,7 @@ class CustomizationViewModel(
         val parsedNumeric = maxNumericText.trim().takeIf { it.isNotEmpty() }?.replace(',', '.')?.toFloatOrNull()
         viewModelScope.launch {
             val (res, snapshot) = withContext(Dispatchers.IO) {
-                val r = restrictionsManager.updateEditableRule(
+                val r = motorCentral.updateEditableRule(
                     profileId = profileId,
                     ruleId = ruleId,
                     enabled = enabled,
@@ -453,7 +570,17 @@ class CustomizationViewModel(
                     maxNumericLimit = parsedNumeric,
                     author = author
                 )
-                r to restrictionsManager.getSnapshot()
+                r to motorCentral.getSnapshot()
+            }
+            if (!res.accepted) {
+                AppDiagnosticsCenter.reportRuleBlock(
+                    title = "Alteração de regra recusada pelo Motor Central",
+                    whereHappened = "CustomizationViewModel.updateRestrictionRule -> MotorCentralGeracaoEdicao.updateEditableRule",
+                    moment = "Edição da regra '$ruleId' no perfil ${profileId.displayName}",
+                    blockingReason = res.message,
+                    triggeringCall = "CustomizationViewModel.updateRestrictionRule(profile=$profileId, ruleId=$ruleId)",
+                    ruleId = ruleId
+                )
             }
             _uiState.update {
                 it.copy(
@@ -475,7 +602,7 @@ class CustomizationViewModel(
         val parsedTerms = termsCsv.split(',').map { it.trim() }.filter { it.isNotBlank() }
         viewModelScope.launch {
             val (res, snapshot) = withContext(Dispatchers.IO) {
-                val r = restrictionsManager.addCustomRule(
+                val r = motorCentral.addCustomRule(
                     profileId = profileId,
                     title = title,
                     description = description,
@@ -483,7 +610,49 @@ class CustomizationViewModel(
                     blockedTerms = parsedTerms,
                     author = author
                 )
-                r to restrictionsManager.getSnapshot()
+                r to motorCentral.getSnapshot()
+            }
+            if (!res.accepted) {
+                AppDiagnosticsCenter.reportRuleBlock(
+                    title = "Criação de regra personalizada recusada",
+                    whereHappened = "CustomizationViewModel.addCustomRestrictionRule -> MotorCentralGeracaoEdicao.addCustomRule",
+                    moment = "Adição de regra '$title' no perfil ${profileId.displayName}",
+                    blockingReason = res.message,
+                    triggeringCall = "CustomizationViewModel.addCustomRestrictionRule(profile=$profileId, title=$title)"
+                )
+            }
+            _uiState.update {
+                it.copy(
+                    restrictionsSnapshot = snapshot,
+                    statusMessage = res.message
+                )
+            }
+        }
+    }
+
+    fun deleteCustomRestrictionRule(
+        profileId: RestrictionProfileId,
+        ruleId: String
+    ) {
+        val author = _uiState.value.authorInput
+        viewModelScope.launch {
+            val (res, snapshot) = withContext(Dispatchers.IO) {
+                val r = motorCentral.deleteCustomRule(
+                    profileId = profileId,
+                    ruleId = ruleId,
+                    author = author
+                )
+                r to motorCentral.getSnapshot()
+            }
+            if (!res.accepted) {
+                AppDiagnosticsCenter.reportRuleBlock(
+                    title = "Exclusão de regra recusada pelo Motor Central",
+                    whereHappened = "CustomizationViewModel.deleteCustomRestrictionRule -> MotorCentralGeracaoEdicao.deleteCustomRule",
+                    moment = "Tentativa de exclusão da regra '$ruleId'",
+                    blockingReason = res.message,
+                    triggeringCall = "CustomizationViewModel.deleteCustomRestrictionRule(profile=$profileId, ruleId=$ruleId)",
+                    ruleId = ruleId
+                )
             }
             _uiState.update {
                 it.copy(
@@ -498,8 +667,8 @@ class CustomizationViewModel(
         val author = _uiState.value.authorInput
         viewModelScope.launch {
             val (res, snapshot) = withContext(Dispatchers.IO) {
-                val r = restrictionsManager.resetProfileToDefaults(profileId, author)
-                r to restrictionsManager.getSnapshot()
+                val r = motorCentral.resetProfileToDefaults(profileId, author)
+                r to motorCentral.getSnapshot()
             }
             _uiState.update {
                 it.copy(
@@ -513,14 +682,14 @@ class CustomizationViewModel(
     class Factory(
         private val patchRepository: PatchRepository,
         private val projectRepository: ProjectRepository,
-        private val restrictionsManager: RestrictionsManager
+        private val motorCentral: MotorCentralGeracaoEdicao
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             return CustomizationViewModel(
                 patchRepository = patchRepository,
                 projectRepository = projectRepository,
-                restrictionsManager = restrictionsManager
+                motorCentral = motorCentral
             ) as T
         }
     }

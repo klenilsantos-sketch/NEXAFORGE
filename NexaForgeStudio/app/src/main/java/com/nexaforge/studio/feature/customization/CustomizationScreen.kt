@@ -40,8 +40,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nexaforge.studio.customization.SourceModule
-import com.nexaforge.studio.restrictions.RestrictionProfileId
-import com.nexaforge.studio.restrictions.RuleScope
+import com.nexaforge.studio.engine.core.RestrictionProfileId
+import com.nexaforge.studio.engine.core.RuleScope
 import com.nexaforge.studio.ui.components.NexaScreenScaffold
 import com.nexaforge.studio.ui.components.SecondaryMenuAction
 import com.nexaforge.studio.ui.components.TaskStatusStrip
@@ -57,6 +57,9 @@ fun CustomizationScreen(
     onSearchQueryChange: (String) -> Unit,
     onSelectFile: (String) -> Unit,
     onEditorContentChange: (String) -> Unit,
+    onClearEditorContent: () -> Unit = {},
+    onPasteEditorContent: (String) -> Unit = {},
+    onUndoEditorEdit: () -> Unit = {},
     onAuthorChange: (String) -> Unit,
     onReasonChange: (String) -> Unit,
     onSaveDraft: () -> Unit,
@@ -72,6 +75,7 @@ fun CustomizationScreen(
     onSwitchRestrictionProfile: (RestrictionProfileId) -> Unit,
     onUpdateRestrictionRule: (RestrictionProfileId, String, Boolean, String, String) -> Unit,
     onAddCustomRestrictionRule: (RestrictionProfileId, String, String, RuleScope, String) -> Unit,
+    onDeleteCustomRestrictionRule: (RestrictionProfileId, String) -> Unit = { _, _ -> },
     onResetRestrictionProfile: (RestrictionProfileId) -> Unit,
     onNavigateBack: () -> Unit
 ) {
@@ -177,10 +181,11 @@ fun CustomizationScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     uiState.catalogEntries.forEach { entry ->
+                        val chipTitle = entry.subtopicTitle.ifBlank { entry.displayName }
                         FilterChip(
                             selected = snapshot?.entry?.relativePath == entry.relativePath,
                             onClick = { onSelectFile(entry.relativePath) },
-                            label = { Text(entry.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            label = { Text(chipTitle, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                         )
                     }
                 }
@@ -191,9 +196,16 @@ fun CustomizationScreen(
                             modifier = Modifier.padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            if (snapshot.entry.subtopicTitle.isNotBlank()) {
+                                Text(
+                                    text = snapshot.entry.subtopicTitle,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
                             Text(
                                 text = snapshot.entry.relativePath,
-                                style = MaterialTheme.typography.titleMedium
+                                style = MaterialTheme.typography.titleSmall
                             )
                             Text(
                                 text = snapshot.entry.purpose,
@@ -257,12 +269,47 @@ fun CustomizationScreen(
                         )
                     }
 
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { clipboard.setText(AnnotatedString(uiState.editorContent)) },
+                            enabled = uiState.editorContent.isNotEmpty()
+                        ) {
+                            Text("Selecionar e copiar")
+                        }
+                        OutlinedButton(
+                            onClick = onClearEditorContent,
+                            enabled = !uiState.isBusy && uiState.editorContent.isNotEmpty()
+                        ) {
+                            Text("Apagar")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val clipText = clipboard.getText()?.text
+                                if (!clipText.isNullOrEmpty()) {
+                                    onPasteEditorContent(clipText)
+                                }
+                            },
+                            enabled = !uiState.isBusy
+                        ) {
+                            Text("Colar")
+                        }
+                        OutlinedButton(
+                            onClick = onUndoEditorEdit,
+                            enabled = !uiState.isBusy && uiState.canUndoEditor
+                        ) {
+                            Text("Desfazer")
+                        }
+                    }
+
                     OutlinedTextField(
                         value = uiState.editorContent,
                         onValueChange = onEditorContentChange,
-                        label = { Text("Editor técnico (${snapshot.entry.language.label})") },
+                        label = { Text("Editor técnico (${snapshot.entry.language.label} • ${uiState.editorContent.lines().size} linhas)") },
                         textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                        minLines = 8,
+                        minLines = 10,
                         modifier = Modifier.fillMaxWidth()
                     )
 
@@ -487,6 +534,16 @@ fun CustomizationScreen(
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Text("Validar e salvar regra")
+                                    }
+                                }
+                                if (rule.isCustom) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            onDeleteCustomRestrictionRule(activeProfile.profileId, rule.id)
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("Excluir regra personalizada")
                                     }
                                 }
                             }

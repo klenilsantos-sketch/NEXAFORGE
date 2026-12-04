@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -148,8 +149,17 @@ class VehicleShowcaseViewModel(
                     )
                 }
             }.onFailure { err ->
+                val msg = err.message ?: "Falha ao configurar dados da loja."
+                AppDiagnosticsCenter.reportError(
+                    title = "Erro ao salvar configuração da loja",
+                    whereHappened = "VehicleShowcaseViewModel.configureStoreAndChannel",
+                    moment = "Configuração do canal '${channelType.label}' na Loja",
+                    whatCaused = msg,
+                    triggeringCall = "VehicleShowcaseViewModel.configureStoreAndChannel()",
+                    throwable = err
+                )
                 _uiState.update {
-                    it.copy(statusMessage = err.message ?: "Falha ao configurar dados da loja.")
+                    it.copy(statusMessage = msg)
                 }
             }
         }
@@ -168,8 +178,17 @@ class VehicleShowcaseViewModel(
                     )
                 }
             }.onFailure { err ->
+                val msg = err.message ?: "Credenciais inválidas."
+                AppDiagnosticsCenter.reportError(
+                    title = "Falha de autenticação do operador",
+                    whereHappened = "VehicleShowcaseViewModel.signInOperator",
+                    moment = "Login na aba Atendimento",
+                    whatCaused = msg,
+                    triggeringCall = "VehicleShowcaseViewModel.signInOperator()",
+                    throwable = err
+                )
                 _uiState.update {
-                    it.copy(statusMessage = err.message ?: "Credenciais inválidas.")
+                    it.copy(statusMessage = msg)
                 }
             }
         }
@@ -218,7 +237,16 @@ class VehicleShowcaseViewModel(
                 _uiState.update { it.copy(selectedVehicle = created) }
                 refreshAll(notice = "Veículo '${created.headline}' adicionado ao catálogo da loja.")
             }.onFailure { err ->
-                _uiState.update { it.copy(statusMessage = err.message ?: "Dados do veículo inválidos.") }
+                val msg = err.message ?: "Dados do veículo inválidos."
+                AppDiagnosticsCenter.reportError(
+                    title = "Erro ao cadastrar veículo no catálogo",
+                    whereHappened = "VehicleShowcaseViewModel.addVehicleListing",
+                    moment = "Validação/gravação do veículo '$brand $model'",
+                    whatCaused = msg,
+                    triggeringCall = "VehicleShowcaseViewModel.addVehicleListing()",
+                    throwable = err
+                )
+                _uiState.update { it.copy(statusMessage = msg) }
             }
         }
     }
@@ -232,7 +260,16 @@ class VehicleShowcaseViewModel(
                 _uiState.update { it.copy(selectedVehicle = updatedVehicle) }
                 refreshAll(notice = "Foto adicionada à galeria de ${updatedVehicle.headline}.")
             }.onFailure { err ->
-                _uiState.update { it.copy(statusMessage = err.message ?: "Falha ao anexar foto do veículo.") }
+                val msg = err.message ?: "Falha ao anexar foto do veículo."
+                AppDiagnosticsCenter.reportError(
+                    title = "Erro ao anexar foto do veículo",
+                    whereHappened = "VehicleShowcaseViewModel.attachVehiclePhoto",
+                    moment = "Importação de foto da galeria para veículo '$vehicleId'",
+                    whatCaused = msg,
+                    triggeringCall = "VehicleShowcaseViewModel.attachVehiclePhoto(vehicleId=$vehicleId)",
+                    throwable = err
+                )
+                _uiState.update { it.copy(statusMessage = msg) }
             }
         }
     }
@@ -298,7 +335,16 @@ class VehicleShowcaseViewModel(
             res.onSuccess { req ->
                 refreshAll(notice = "${req.type.label} registrada: ${req.confirmationStatus}.")
             }.onFailure { err ->
-                _uiState.update { it.copy(statusMessage = err.message ?: "Preencha os campos obrigatórios.") }
+                val msg = err.message ?: "Preencha os campos obrigatórios."
+                AppDiagnosticsCenter.reportError(
+                    title = "Erro ao registrar solicitação comercial",
+                    whereHappened = "VehicleShowcaseViewModel.submitLeadRequest",
+                    moment = "Envio de '${type.label}' na vitrine",
+                    whatCaused = msg,
+                    triggeringCall = "VehicleShowcaseViewModel.submitLeadRequest(type=$type)",
+                    throwable = err
+                )
+                _uiState.update { it.copy(statusMessage = msg) }
             }
         }
     }
@@ -324,10 +370,19 @@ class VehicleShowcaseViewModel(
                 }
                 onUnlocked()
             }.onFailure { err ->
+                val msg = err.message ?: "Falha ao executar backup da loja."
+                AppDiagnosticsCenter.reportError(
+                    title = "Falha ao criar backup da loja",
+                    whereHappened = "VehicleShowcaseViewModel.executeStoreBackupAndUnlockInternalStudio",
+                    moment = "Execução do backup preventivo SHA-256",
+                    whatCaused = msg,
+                    triggeringCall = "VehicleShowcaseViewModel.executeStoreBackupAndUnlockInternalStudio()",
+                    throwable = err
+                )
                 _uiState.update {
                     it.copy(
                         internalStudioUnlocked = false,
-                        statusMessage = err.message ?: "Falha ao executar backup da loja."
+                        statusMessage = msg
                     )
                 }
             }

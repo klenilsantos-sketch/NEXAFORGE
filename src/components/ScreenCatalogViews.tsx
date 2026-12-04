@@ -53,6 +53,7 @@ import {
   runLocalIa2MaskRefinement,
   runSecondaryAiPass,
 } from '../engine/localImagePipeline';
+import { reportWebDiagnosticError, reportWebExecutionMismatch } from '../engine/diagnosticsBus';
 
 interface CommonViewProps {
   onNavigate: (route: ScreenRoute) => void;
@@ -299,6 +300,14 @@ export const ImageEditorView: React.FC<ImageEditorViewProps> = ({
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erro ao importar imagem selecionada.';
+      reportWebDiagnosticError({
+        title: 'Falha ao importar imagem no Editor',
+        whereHappened: 'ScreenCatalogViews.tsx -> ImageEditorView.handleSelectedFile',
+        moment: `Importação de arquivo (${file.name})`,
+        whatCaused: msg,
+        triggeringCall: `importImageFileToCanvas(${file.name}, 1600)`,
+        error: err,
+      });
       onActionNotice(msg);
     } finally {
       setIsImporting(false);
@@ -319,7 +328,16 @@ export const ImageEditorView: React.FC<ImageEditorViewProps> = ({
       const rotated = await rotateDataUrl90(importedImage.dataUrl);
       onUpdateWorkingImage(rotated.dataUrl, rotated.width, rotated.height, 'Rotação 90° aplicada.');
     } catch (err) {
-      onActionNotice(err instanceof Error ? err.message : 'Erro ao girar imagem.');
+      const msg = err instanceof Error ? err.message : 'Erro ao girar imagem.';
+      reportWebDiagnosticError({
+        title: 'Erro ao girar imagem',
+        whereHappened: 'ScreenCatalogViews.tsx -> ImageEditorView.handleRotate',
+        moment: 'Rotação 90° no canvas do Editor',
+        whatCaused: msg,
+        triggeringCall: 'rotateDataUrl90(importedImage.dataUrl)',
+        error: err,
+      });
+      onActionNotice(msg);
     } finally {
       setIsImporting(false);
     }
@@ -335,7 +353,16 @@ export const ImageEditorView: React.FC<ImageEditorViewProps> = ({
       const cropped = await cropDataUrlPreset(importedImage.dataUrl, preset);
       onUpdateWorkingImage(cropped.dataUrl, cropped.width, cropped.height, `Recorte ${preset} aplicado.`);
     } catch (err) {
-      onActionNotice(err instanceof Error ? err.message : 'Erro ao recortar imagem.');
+      const msg = err instanceof Error ? err.message : 'Erro ao recortar imagem.';
+      reportWebDiagnosticError({
+        title: 'Erro ao recortar imagem',
+        whereHappened: 'ScreenCatalogViews.tsx -> ImageEditorView.handleCrop',
+        moment: `Aplicação do recorte ${preset} no Editor`,
+        whatCaused: msg,
+        triggeringCall: `cropDataUrlPreset(..., "${preset}")`,
+        error: err,
+      });
+      onActionNotice(msg);
     } finally {
       setIsImporting(false);
     }
@@ -747,12 +774,31 @@ export const SelectionView: React.FC<SelectionViewProps> = ({
     onActionNotice(null);
     try {
       const res = await runLocalIa1Segmentation(importedImage.dataUrl, focusHint);
+      if (res.regions.length === 0) {
+        reportWebExecutionMismatch({
+          title: 'IA 1 não retornou regiões segmentadas',
+          whereHappened: 'ScreenCatalogViews.tsx -> SelectionView.runIa1Local',
+          moment: 'Análise de segmentação IA 1 na CPU',
+          expectedOutcome: 'Lista com pelo menos 1 região detectada',
+          actualOutcome: '0 regiões retornadas pela IA 1',
+          triggeringCall: `runLocalIa1Segmentation(focusHint="${focusHint}")`,
+        });
+      }
       onRegionsChange(res.regions);
       setSelectedId(res.regions[0]?.regionId ?? null);
       setCpuMaskPreviewUrl(res.overlayDataUrl);
       onActionNotice(res.summary);
     } catch (err) {
-      onActionNotice(err instanceof Error ? err.message : 'Erro ao executar IA 1 local.');
+      const msg = err instanceof Error ? err.message : 'Erro ao executar IA 1 local.';
+      reportWebDiagnosticError({
+        title: 'Falha na análise IA 1',
+        whereHappened: 'ScreenCatalogViews.tsx -> SelectionView.runIa1Local',
+        moment: 'Segmentação local de regiões na tela de Seleção',
+        whatCaused: msg,
+        triggeringCall: `runLocalIa1Segmentation(focusHint="${focusHint}")`,
+        error: err,
+      });
+      onActionNotice(msg);
     } finally {
       setIsAnalyzing(false);
     }
@@ -1121,7 +1167,16 @@ export const RefinementView: React.FC<RefinementViewProps> = ({
       onRefinementComplete(report);
       onActionNotice(`IA 2 Local (${report.modelUsed}) refinou as máscaras sem chamar gerador.`);
     } catch (err) {
-      onActionNotice(err instanceof Error ? err.message : 'Erro ao executar IA 2.');
+      const msg = err instanceof Error ? err.message : 'Erro ao executar IA 2.';
+      reportWebDiagnosticError({
+        title: 'Falha no refinamento IA 2',
+        whereHappened: 'ScreenCatalogViews.tsx -> RefinementView.runIa2Local',
+        moment: `Refinamento de contornos (feather=${featherPx}px)`,
+        whatCaused: msg,
+        triggeringCall: `runLocalIa2MaskRefinement(regions=${regions.length}, feather=${featherPx})`,
+        error: err,
+      });
+      onActionNotice(msg);
     } finally {
       setIsRefining(false);
     }
@@ -1317,11 +1372,29 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
       return;
     }
     if (mode === 'INPAINT' && !paintedMaskDataUrl && regions.length === 0) {
-      setErrorBanner('Modo INPAINT requer máscara: pinte a área na tela IA 1 / Pincel antes de gerar.');
+      const msg = 'Modo INPAINT requer máscara: pinte a área na tela IA 1 / Pincel antes de gerar.';
+      setErrorBanner(msg);
+      reportWebDiagnosticError({
+        title: 'INPAINT bloqueado sem máscara',
+        whereHappened: 'ScreenCatalogViews.tsx -> GenerationView.handleRunFirstAi',
+        moment: 'Pré-validação de entrada antes de chamar a 1ª IA',
+        whatCaused: msg,
+        triggeringCall: 'GenerationView.handleRunFirstAi(mode=INPAINT, mask=ausente)',
+        severity: 'Bloqueio por Regra / Validação',
+      });
       return;
     }
     if (hasAnySelection && !isSelectionApproved && mode === 'INPAINT') {
-      onActionNotice('Aprove as máscaras selecionadas antes de iniciar o INPAINT.');
+      const msg = 'Aprove as máscaras selecionadas antes de iniciar o INPAINT.';
+      reportWebDiagnosticError({
+        title: 'Aprovação de máscara pendente',
+        whereHappened: 'ScreenCatalogViews.tsx -> GenerationView.handleRunFirstAi',
+        moment: 'Portão de aprovação antes da inferência INPAINT',
+        whatCaused: msg,
+        triggeringCall: 'GenerationView.handleRunFirstAi(isSelectionApproved=false)',
+        severity: 'Bloqueio por Regra / Validação',
+      });
+      onActionNotice(msg);
       return;
     }
 
@@ -1355,6 +1428,17 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
           setProgressLabel(label);
         }
       );
+
+      if (!output.imageDataUrl) {
+        reportWebExecutionMismatch({
+          title: '1ª IA não entregou imagem gerada',
+          whereHappened: 'ScreenCatalogViews.tsx -> GenerationView.handleRunFirstAi',
+          moment: `Finalização da geração no modo ${mode}`,
+          expectedOutcome: 'URL/DataURL válida da imagem produzida pela 1ª IA',
+          actualOutcome: 'output.imageDataUrl veio vazio',
+          triggeringCall: `runLocalAiImageGeneration(mode=${mode}, engine=${engineChoice})`,
+        });
+      }
 
       setPass1Url(output.imageDataUrl);
       setPass1EngineUsed(output.engineUsed);
@@ -1390,6 +1474,14 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
       const msg = err instanceof Error ? err.message : 'Erro real ao executar geração neural local.';
       setErrorBanner(msg);
       setProgressLabel('Falha na inferência local');
+      reportWebDiagnosticError({
+        title: 'Erro na execução da 1ª IA',
+        whereHappened: 'ScreenCatalogViews.tsx -> GenerationView.handleRunFirstAi',
+        moment: `Execução do pipeline de geração (modo=${mode}, engine=${engineChoice})`,
+        whatCaused: msg,
+        triggeringCall: `runLocalAiImageGeneration(mode=${mode}, steps=${steps}, seed=${seed})`,
+        error: err,
+      });
       onActionNotice(msg);
     } finally {
       setIsGenerating(false);
@@ -1428,6 +1520,17 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
         }
       );
 
+      if (!output2.imageDataUrl) {
+        reportWebExecutionMismatch({
+          title: '2ª IA não entregou imagem final',
+          whereHappened: 'ScreenCatalogViews.tsx -> GenerationView.handlePassToSecondAi',
+          moment: `Finalização da 2ª passagem neural (${mode})`,
+          expectedOutcome: 'URL/DataURL válida produzida pela 2ª IA',
+          actualOutcome: 'output2.imageDataUrl veio vazio',
+          triggeringCall: `runSecondaryAiPass(mode=${mode}, previousEngine=${pass1EngineUsed ?? 'auto'})`,
+        });
+      }
+
       setPass2Url(output2.imageDataUrl);
       setResultNotes(output2.notes);
       setStatsSummary(
@@ -1461,6 +1564,14 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
       const msg = err instanceof Error ? err.message : 'Erro real na execução da 2ª IA.';
       setErrorBanner(msg);
       setProgressLabel('Falha na 2ª IA');
+      reportWebDiagnosticError({
+        title: 'Erro na execução da 2ª IA',
+        whereHappened: 'ScreenCatalogViews.tsx -> GenerationView.handlePassToSecondAi',
+        moment: `Passagem sequencial para 2ª IA (${mode})`,
+        whatCaused: msg,
+        triggeringCall: `runSecondaryAiPass(mode=${mode}, previousEngine=${pass1EngineUsed ?? 'auto'})`,
+        error: err,
+      });
       onActionNotice(msg);
     } finally {
       setIsGenerating(false);

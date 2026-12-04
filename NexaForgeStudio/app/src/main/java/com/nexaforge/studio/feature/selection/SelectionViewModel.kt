@@ -5,6 +5,8 @@ import android.graphics.BitmapFactory
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
+import com.nexaforge.studio.data.repository.ProjectRepository
 import com.nexaforge.studio.domain.model.MaskEditOperation
 import com.nexaforge.studio.domain.model.ProjectRecord
 import com.nexaforge.studio.domain.model.SelectionPackage
@@ -19,6 +21,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -48,7 +51,8 @@ data class SelectionUiState(
 
 class SelectionViewModel(
     private val runSelectionUseCase: RunSelectionUseCase,
-    private val segmentationRepository: SegmentationRepository
+    private val segmentationRepository: SegmentationRepository,
+    private val projectRepository: ProjectRepository? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -135,11 +139,25 @@ class SelectionViewModel(
                         statusDetail = "Segmentando pessoa, rosto e marcos..."
                     )
                 }
-                val result = runSelectionUseCase.execute(project)
+                val activePrompt = runCatching {
+                    projectRepository?.preferencesFlow?.firstOrNull()?.savedPositivePrompt.orEmpty()
+                }.getOrDefault("")
+                val result = runSelectionUseCase.execute(project, promptHint = activePrompt)
                 result.fold(
                     onSuccess = { pkg ->
+                        if (pkg.masks.isEmpty()) {
+                            AppDiagnosticsCenter.reportExecutionMismatch(
+                                title = "IA 1 concluiu sem gerar máscaras",
+                                whereHappened = "SelectionViewModel.runInitialSegmentation -> MlKitSegmentationEngine",
+                                moment = "Análise visual da imagem do projeto '${project.name}'",
+                                expectedOutcome = "Ao menos uma região/máscara gerada pela IA 1",
+                                actualOutcome = "SelectionPackage v${pkg.version} retornou 0 máscaras",
+                                triggeringCall = "SelectionViewModel.runInitialSegmentation(projectId=${project.id})"
+                            )
+                        }
                         undoStack.clear()
-                        val firstRegion = pkg.masks.firstOrNull()?.regionId
+                        val firstRegion = pkg.matchedRegionIds.firstOrNull()
+                            ?: pkg.masks.firstOrNull()?.regionId
                         val maskBmp = pkg.masks.firstOrNull { it.regionId == firstRegion }
                             ?.maskPath?.let { loadBitmap(it) }
                         _uiState.update {
@@ -150,17 +168,30 @@ class SelectionViewModel(
                                 canUndoManualEdit = false,
                                 taskState = TaskVisualState.CONCLUIDO,
                                 statusDetail = "v${pkg.version}: ${pkg.masks.size} máscaras, ${pkg.landmarks.size} pontos",
-                                feedbackMessage = "IA 1 concluída. Ajuste manualmente ou refine com a IA 2."
+                                feedbackMessage = if (pkg.requestedPromptSummary.isNotBlank()) {
+                                    "IA 1 concluída. ${pkg.requestedPromptSummary}"
+                                } else {
+                                    "IA 1 concluída. Ajuste manualmente ou refine com a IA 2."
+                                }
                             )
                         }
                     },
                     onFailure = { error ->
                         if (error is CancellationException) throw error
+                        val msg = error.message ?: "Erro ao segmentar imagem."
+                        AppDiagnosticsCenter.reportError(
+                            title = "Falha na análise/seleção da IA 1",
+                            whereHappened = "SelectionViewModel.runInitialSegmentation -> RunSelectionUseCase.execute",
+                            moment = "Segmentação ML Kit da foto '${project.name}'",
+                            whatCaused = msg,
+                            triggeringCall = "SelectionViewModel.runInitialSegmentation(projectId=${project.id})",
+                            throwable = error
+                        )
                         _uiState.update {
                             it.copy(
                                 taskState = TaskVisualState.ERRO,
                                 statusDetail = "Falha na IA 1",
-                                feedbackMessage = error.message ?: "Erro ao segmentar imagem."
+                                feedbackMessage = msg
                             )
                         }
                     }
@@ -259,12 +290,21 @@ class SelectionViewModel(
                 throw e
             } catch (e: Exception) {
                 if (undoStack.isNotEmpty()) undoStack.removeLast()
+                val msg = e.message ?: "Erro ao editar máscara."
+                AppDiagnosticsCenter.reportError(
+                    title = "Erro ao editar máscara manualmente",
+                    whereHappened = "SelectionViewModel.applyManualOperation -> SegmentationRepository.applyManualEdit",
+                    moment = "Operação '${operationLabel(operation)}' na região '${targetMask.label}'",
+                    whatCaused = msg,
+                    triggeringCall = "SelectionViewModel.applyManualOperation(operation=$operation, regionId=$regionId)",
+                    throwable = e
+                )
                 _uiState.update {
                     it.copy(
                         taskState = TaskVisualState.ERRO,
                         canUndoManualEdit = undoStack.isNotEmpty(),
                         statusDetail = "Falha no ajuste manual",
-                        feedbackMessage = e.message ?: "Erro ao editar máscara."
+                        feedbackMessage = msg
                     )
                 }
             }
@@ -385,12 +425,13 @@ class SelectionViewModel(
 
     class Factory(
         private val runSelectionUseCase: RunSelectionUseCase,
-        private val segmentationRepository: SegmentationRepository
+        private val segmentationRepository: SegmentationRepository,
+        private val projectRepository: ProjectRepository? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             if (modelClass.isAssignableFrom(SelectionViewModel::class.java)) {
-                return SelectionViewModel(runSelectionUseCase, segmentationRepository) as T
+                return SelectionViewModel(runSelectionUseCase, segmentationRepository, projectRepository) as T
             }
             throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
         }

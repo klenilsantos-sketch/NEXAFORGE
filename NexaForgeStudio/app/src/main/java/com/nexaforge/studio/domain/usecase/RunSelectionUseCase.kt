@@ -9,12 +9,15 @@ class RunSelectionUseCase(
     private val resourceManager: EngineResourceManager,
     private val segmentationRepository: SegmentationRepository
 ) {
-    suspend fun execute(project: ProjectRecord): Result<SelectionPackage> = runCatching {
+    suspend fun execute(
+        project: ProjectRecord,
+        promptHint: String = ""
+    ): Result<SelectionPackage> = runCatching {
         resourceManager.withHeavyEngine(
             engineId = ENGINE_ID,
             onUnload = { segmentationRepository.unloadEngine() }
         ) {
-            segmentationRepository.runInitialSelection(project)
+            segmentationRepository.runInitialSelection(project, promptHint = promptHint)
         }
     }
 

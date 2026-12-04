@@ -9,12 +9,14 @@ import com.nexaforge.studio.domain.model.GenerationRequest
 import com.nexaforge.studio.domain.model.GenerationResult
 import com.nexaforge.studio.domain.model.LoadResult
 import com.nexaforge.studio.domain.model.LocalDreamWireProtocol
+import com.nexaforge.studio.domain.model.PreservedVsEditedComparison
 import com.nexaforge.studio.domain.model.SelectionPackage
 import com.nexaforge.studio.domain.usecase.GenerateImageUseCase
 import com.nexaforge.studio.domain.usecase.RunSelectionUseCase
 import com.nexaforge.studio.engine.generation.ImageGenerationEngine
 import com.nexaforge.studio.engine.orchestration.AiPipelineCoordinator
 import com.nexaforge.studio.engine.orchestration.EngineResourceManager
+import com.nexaforge.studio.engine.orchestration.Ia2PostGenerationEvaluator
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.runTest
@@ -192,5 +194,38 @@ class PipelineAndParameterLimitsUnitTest {
         assertTrue("Engine anterior IA 1 deve ser descarregada antes de gerar", ia1Unloaded)
         assertTrue(fakeEngine.generateCalled)
         assertEquals(1234L, res.durationMillis)
+    }
+
+    @Test
+    fun ia2Evaluator_approvesHealthyOutputsWithoutRefinementAndFlagsDefectiveOutputs() {
+        val healthyInpaint = Ia2PostGenerationEvaluator.assessQualityThresholds(
+            lumaStdDev = 34.2f,
+            laplacianSharpness = 9.4f,
+            mode = GenerationMode.INPAINT,
+            comparisonAgainstOriginal = PreservedVsEditedComparison(
+                preservedPixelCount = 900,
+                editedPixelCount = 300,
+                meanPreservedDelta = 0.004f,
+                meanEditedDelta = 0.28f,
+                preservationScorePercent = 99.6f
+            )
+        )
+        assertFalse("Resultado saudável deve ser aprovado sem modificação desnecessária", healthyInpaint.needsRefinement)
+        assertTrue(healthyInpaint.reasons.isEmpty())
+
+        val blurryAndDrifted = Ia2PostGenerationEvaluator.assessQualityThresholds(
+            lumaStdDev = 4.5f,
+            laplacianSharpness = 2.1f,
+            mode = GenerationMode.INPAINT,
+            comparisonAgainstOriginal = PreservedVsEditedComparison(
+                preservedPixelCount = 900,
+                editedPixelCount = 300,
+                meanPreservedDelta = 0.35f,
+                meanEditedDelta = 0.01f,
+                preservationScorePercent = 65.0f
+            )
+        )
+        assertTrue("Saída borrada ou com desvio fora da máscara deve exigir refinamento", blurryAndDrifted.needsRefinement)
+        assertEquals(4, blurryAndDrifted.reasons.size)
     }
 }

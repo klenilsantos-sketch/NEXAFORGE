@@ -41,6 +41,8 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
 
 enum class TaskVisualState(val label: String) {
     AGUARDANDO("Aguardando"),
@@ -74,6 +76,18 @@ fun NexaScreenScaffold(
     var showOverflowMenu by rememberSaveable { mutableStateOf(false) }
     var showHelpDialog by rememberSaveable { mutableStateOf(false) }
     var showDiscardDialog by rememberSaveable { mutableStateOf(false) }
+    val diagUiState by AppDiagnosticsCenter.uiState.collectAsStateWithLifecycle()
+    val allSecondaryActions = remember(secondaryActions, diagUiState.history.size) {
+        secondaryActions + SecondaryMenuAction(
+            id = "diag_reports",
+            label = if (diagUiState.history.isNotEmpty()) {
+                "Relatórios de erro (${diagUiState.history.size})"
+            } else {
+                "Relatórios de erro"
+            },
+            onClick = { AppDiagnosticsCenter.openHistory() }
+        )
+    }
 
     val handleBack: () -> Unit = {
         if (hasUnsavedChanges) {
@@ -118,7 +132,7 @@ fun NexaScreenScaffold(
                             contentDescription = "Ajuda contextual"
                         )
                     }
-                    if (secondaryActions.isNotEmpty()) {
+                    if (allSecondaryActions.isNotEmpty()) {
                         Box {
                             IconButton(
                                 onClick = { showOverflowMenu = true },
@@ -133,7 +147,7 @@ fun NexaScreenScaffold(
                                 expanded = showOverflowMenu,
                                 onDismissRequest = { showOverflowMenu = false }
                             ) {
-                                secondaryActions.forEach { action ->
+                                allSecondaryActions.forEach { action ->
                                     DropdownMenuItem(
                                         text = { Text(action.label) },
                                         onClick = {

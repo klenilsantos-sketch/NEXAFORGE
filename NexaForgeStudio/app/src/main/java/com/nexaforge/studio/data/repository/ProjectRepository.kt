@@ -120,6 +120,27 @@ class ProjectRepository(
         return updatedHistory
     }
 
+    suspend fun setExcludePersonalPhotosFromCodeExports(enabled: Boolean) {
+        preferencesStore.setExcludePersonalPhotosFromCodeExports(enabled)
+    }
+
+    suspend fun restorePreferencesSnapshot(
+        saveHistoryEnabled: Boolean,
+        exportToMediaStoreByDefault: Boolean,
+        excludePersonalPhotosFromCodeExports: Boolean,
+        lowMemoryProfileEnabled: Boolean,
+        savedPositivePrompt: String,
+        savedNegativePrompt: String
+    ) {
+        preferencesStore.setSaveHistoryEnabled(saveHistoryEnabled)
+        preferencesStore.setExportToMediaStoreByDefault(exportToMediaStoreByDefault)
+        preferencesStore.setExcludePersonalPhotosFromCodeExports(excludePersonalPhotosFromCodeExports)
+        preferencesStore.setLowMemoryProfileEnabled(lowMemoryProfileEnabled)
+        if (savedPositivePrompt.isNotBlank() || savedNegativePrompt.isNotBlank()) {
+            saveStudioPrompt(savedPositivePrompt, savedNegativePrompt)
+        }
+    }
+
     suspend fun clearAllHistory() {
         projectDao.clearAllHistory()
     }

@@ -40,7 +40,8 @@ class MainActivity : ComponentActivity() {
             val selectionViewModel: SelectionViewModel = viewModel(
                 factory = SelectionViewModel.Factory(
                     runSelectionUseCase = app.runSelectionUseCase,
-                    segmentationRepository = app.segmentationRepository
+                    segmentationRepository = app.segmentationRepository,
+                    projectRepository = app.projectRepository
                 )
             )
             val refinementViewModel: RefinementViewModel = viewModel(
@@ -57,7 +58,7 @@ class MainActivity : ComponentActivity() {
                     coordinator = app.aiPipelineCoordinator,
                     requestMapper = app.generationRequestMapper,
                     projectRepository = app.projectRepository,
-                    restrictionsManager = app.restrictionsManager,
+                    motorCentral = app.motorCentral,
                     mnnModelDownloader = app.mnnModelDownloader,
                     ia2Evaluator = app.ia2PostGenerationEvaluator
                 )
@@ -71,7 +72,7 @@ class MainActivity : ComponentActivity() {
                 factory = CustomizationViewModel.Factory(
                     patchRepository = app.patchRepository,
                     projectRepository = app.projectRepository,
-                    restrictionsManager = app.restrictionsManager
+                    motorCentral = app.motorCentral
                 )
             )
             val vehicleShowcaseViewModel: VehicleShowcaseViewModel = viewModel(

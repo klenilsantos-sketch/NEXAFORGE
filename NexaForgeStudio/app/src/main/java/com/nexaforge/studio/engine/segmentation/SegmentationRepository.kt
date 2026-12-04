@@ -27,7 +27,10 @@ class SegmentationRepository(
     fun isExternalRefinerInstalled(): Boolean =
         maskRefinementEngine?.isExternalRefinerModelInstalled() ?: false
 
-    suspend fun runInitialSelection(project: ProjectRecord): SelectionPackage {
+    suspend fun runInitialSelection(
+        project: ProjectRecord,
+        promptHint: String = ""
+    ): SelectionPackage {
         val imagePath = project.originalImagePath
         require(!imagePath.isNullOrBlank()) {
             "Importe e salve uma imagem no Editor antes de executar a seleção IA 1."
@@ -38,7 +41,8 @@ class SegmentationRepository(
             imagePath = imagePath,
             projectId = project.id,
             version = nextVersion,
-            previous = null
+            previous = null,
+            promptHint = promptHint
         )
 
         val validationErrors = selectionPackage.validateContract()

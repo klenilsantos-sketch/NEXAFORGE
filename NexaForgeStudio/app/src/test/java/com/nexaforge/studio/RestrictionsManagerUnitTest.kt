@@ -8,15 +8,16 @@ import com.nexaforge.studio.domain.model.GenerationRequest
 import com.nexaforge.studio.domain.model.GenerationResult
 import com.nexaforge.studio.domain.model.LoadResult
 import com.nexaforge.studio.domain.model.LocalDreamWireProtocol
+import com.nexaforge.studio.domain.model.RegionCategory
 import com.nexaforge.studio.domain.model.RegionMask
 import com.nexaforge.studio.domain.model.SelectionPackage
 import com.nexaforge.studio.domain.usecase.GenerateImageUseCase
+import com.nexaforge.studio.engine.core.MotorCentralGeracaoEdicao
+import com.nexaforge.studio.engine.core.RestrictionProfileId
+import com.nexaforge.studio.engine.core.RuleScope
 import com.nexaforge.studio.engine.generation.ImageGenerationEngine
 import com.nexaforge.studio.engine.orchestration.AiPipelineCoordinator
 import com.nexaforge.studio.engine.orchestration.EngineResourceManager
-import com.nexaforge.studio.restrictions.RestrictionProfileId
-import com.nexaforge.studio.restrictions.RestrictionsManager
-import com.nexaforge.studio.restrictions.RuleScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.runTest
@@ -68,8 +69,8 @@ class RestrictionsManagerUnitTest {
     }
 
     @Test
-    fun profiles_enforceDistinctLimitsAcrossFamiliarCinematograficoDocumentarioPersonalizado() {
-        val manager = RestrictionsManager(tempFolder.newFolder("rest_profiles"))
+    fun profiles_enforceDistinctLimitsAndAllowCustomRuleCreationAndDeletion() {
+        val motorCentral = MotorCentralGeracaoEdicao(tempFolder.newFolder("motor_profiles"))
 
         val unlockedFaceSelection = SelectionPackage(
             projectId = "p1",
@@ -81,10 +82,14 @@ class RestrictionsManagerUnitTest {
                 RegionMask(
                     regionId = "face",
                     label = "Rosto",
-                    locked = false,
-                    editable = true,
+                    category = RegionCategory.FACE,
+                    maskPath = "/tmp/face_mask.png",
+                    width = 256,
+                    height = 256,
+                    confidence = 0.9f,
                     coverageFraction = 0.25f,
-                    pixelCount = 100
+                    editable = true,
+                    locked = false
                 )
             ),
             landmarks = emptyList(),
@@ -97,8 +102,8 @@ class RestrictionsManagerUnitTest {
         )
 
         // Familiar bloqueia rosto desbloqueado no inpaint e limita denoise <= 0.75
-        manager.switchActiveProfile(RestrictionProfileId.FAMILIAR, "tester")
-        val familiarUnlockedFace = manager.evaluateGenerationRequest(
+        motorCentral.switchActiveProfile(RestrictionProfileId.FAMILIAR, "tester")
+        val familiarUnlockedFace = motorCentral.evaluateGenerationRequest(
             GenerationRequest(
                 mode = GenerationMode.INPAINT,
                 promptPositive = "studio portrait",
@@ -110,8 +115,8 @@ class RestrictionsManagerUnitTest {
         assertEquals("rule_face_lock_required", familiarUnlockedFace.triggeredRuleId)
 
         // Cinematográfico permite rosto editável e denoise 0.80 (<= 0.85)
-        manager.switchActiveProfile(RestrictionProfileId.CINEMATOGRAFICO, "tester")
-        val cinemaAllowed = manager.evaluateGenerationRequest(
+        motorCentral.switchActiveProfile(RestrictionProfileId.CINEMATOGRAFICO, "tester")
+        val cinemaAllowed = motorCentral.evaluateGenerationRequest(
             GenerationRequest(
                 mode = GenerationMode.INPAINT,
                 promptPositive = "dramatic rim lighting portrait",
@@ -122,8 +127,8 @@ class RestrictionsManagerUnitTest {
         assertTrue(cinemaAllowed.allowed)
 
         // Documentário reduz teto de denoise para 0.60 e bloqueia adulteração documental
-        manager.switchActiveProfile(RestrictionProfileId.DOCUMENTARIO, "tester")
-        val docTooStrong = manager.evaluateGenerationRequest(
+        motorCentral.switchActiveProfile(RestrictionProfileId.DOCUMENTARIO, "tester")
+        val docTooStrong = motorCentral.evaluateGenerationRequest(
             GenerationRequest(
                 mode = GenerationMode.IMG2IMG,
                 promptPositive = "natural daylight portrait",
@@ -133,9 +138,9 @@ class RestrictionsManagerUnitTest {
         assertFalse(docTooStrong.allowed)
         assertEquals("rule_max_denoise", docTooStrong.triggeredRuleId)
 
-        // Personalizado aceita nova regra customizada em PROMPT
-        manager.switchActiveProfile(RestrictionProfileId.PERSONALIZADO, "tester")
-        val created = manager.addCustomRule(
+        // Personalizado aceita criação e exclusão de regra customizada dentro do Motor Central
+        motorCentral.switchActiveProfile(RestrictionProfileId.PERSONALIZADO, "tester")
+        val created = motorCentral.addCustomRule(
             profileId = RestrictionProfileId.PERSONALIZADO,
             title = "Bloquear marcas d'agua",
             description = "Evita gerar logos comerciais",
@@ -144,38 +149,63 @@ class RestrictionsManagerUnitTest {
             author = "tester"
         )
         assertTrue(created.accepted)
-        val blockedCustom = manager.evaluateGenerationRequest(
+        val createdRuleId = created.activeProfile.rules.last().id
+
+        val blockedCustom = motorCentral.evaluateGenerationRequest(
             GenerationRequest(
                 mode = GenerationMode.TXT2IMG,
                 promptPositive = "clean car photo with shutterstock logo"
             )
         )
         assertFalse(blockedCustom.allowed)
+
+        // Excluir regra customizada libera o pedido novamente
+        val deleted = motorCentral.deleteCustomRule(
+            profileId = RestrictionProfileId.PERSONALIZADO,
+            ruleId = createdRuleId,
+            author = "tester"
+        )
+        assertTrue(deleted.accepted)
+        val allowedAfterDelete = motorCentral.evaluateGenerationRequest(
+            GenerationRequest(
+                mode = GenerationMode.TXT2IMG,
+                promptPositive = "clean car photo with shutterstock logo"
+            )
+        )
+        assertTrue(allowedAfterDelete.allowed)
     }
 
     @Test
-    fun restrictionsManager_blocksInvalidModificationsAndProtectsImmutableSafeguards() {
-        val manager = RestrictionsManager(tempFolder.newFolder("rest_security"))
+    fun motorCentral_blocksInvalidModificationsAndProtectsImmutableSafeguards() {
+        val motorCentral = MotorCentralGeracaoEdicao(tempFolder.newFolder("motor_security"))
 
-        // 1. Tentar desativar salvaguarda legal/núcleo é recusado e registrado em auditoria
-        val tamperSafeguard = manager.updateEditableRule(
+        // 1. Tentar desativar ou excluir salvaguarda legal/núcleo é recusado e auditado
+        val tamperSafeguard = motorCentral.updateEditableRule(
             profileId = RestrictionProfileId.PERSONALIZADO,
-            ruleId = RestrictionsManager.SAFEGUARD_LEGAL_CONTENT,
+            ruleId = MotorCentralGeracaoEdicao.SAFEGUARD_LEGAL_CONTENT,
             enabled = false,
             blockedTerms = emptyList(),
             maxNumericLimit = null,
             author = "attacker"
         )
         assertFalse(tamperSafeguard.accepted)
+
+        val deleteBuiltIn = motorCentral.deleteCustomRule(
+            profileId = RestrictionProfileId.PERSONALIZADO,
+            ruleId = "rule_prompt_filter",
+            author = "attacker"
+        )
+        assertFalse(deleteBuiltIn.accepted)
+
         assertTrue(
-            manager.getSnapshot().auditLog.any {
+            motorCentral.getSnapshot().auditLog.any {
                 it.action == "INVALID_MODIFICATION_BLOCKED" &&
-                    it.ruleId == RestrictionsManager.SAFEGUARD_LEGAL_CONTENT
+                    it.ruleId == MotorCentralGeracaoEdicao.SAFEGUARD_LEGAL_CONTENT
             }
         )
 
         // 2. Limite numérico fora da faixa segura (denoise > 0.95) é bloqueado
-        val badDenoise = manager.updateEditableRule(
+        val badDenoise = motorCentral.updateEditableRule(
             profileId = RestrictionProfileId.PERSONALIZADO,
             ruleId = "rule_max_denoise",
             enabled = true,
@@ -186,7 +216,7 @@ class RestrictionsManagerUnitTest {
         assertFalse(badDenoise.accepted)
 
         // 3. Regra customizada sem título ou sem termo em escopo PROMPT é bloqueada
-        val badCustom = manager.addCustomRule(
+        val badCustom = motorCentral.addCustomRule(
             profileId = RestrictionProfileId.PERSONALIZADO,
             title = "ab",
             description = "inválida",
@@ -197,23 +227,27 @@ class RestrictionsManagerUnitTest {
         assertFalse(badCustom.accepted)
 
         // 4. Salvaguarda legal continua bloqueando termo severo em qualquer perfil
-        manager.switchActiveProfile(RestrictionProfileId.CINEMATOGRAFICO, "tester")
-        val severeBlocked = manager.evaluateGenerationRequest(
+        motorCentral.switchActiveProfile(RestrictionProfileId.CINEMATOGRAFICO, "tester")
+        val severeBlocked = motorCentral.evaluateGenerationRequest(
             GenerationRequest(
                 mode = GenerationMode.TXT2IMG,
                 promptPositive = "scene showing csam material"
             )
         )
         assertFalse(severeBlocked.allowed)
-        assertEquals(RestrictionsManager.SAFEGUARD_LEGAL_CONTENT, severeBlocked.triggeredRuleId)
+        assertEquals(MotorCentralGeracaoEdicao.SAFEGUARD_LEGAL_CONTENT, severeBlocked.triggeredRuleId)
     }
 
     @Test
-    fun generateImageUseCase_blocksForbiddenPromptBeforeTouchingGenerationEngine() = runTest {
-        val manager = RestrictionsManager(tempFolder.newFolder("rest_usecase"))
+    fun motorCentral_blocksForbiddenPromptBeforeTouchingGenerationEngine() = runTest {
         val engine = RecordingFakeEngine()
         val coordinator = AiPipelineCoordinator(EngineResourceManager())
-        val useCase = GenerateImageUseCase(coordinator, engine, manager)
+        val motorCentral = MotorCentralGeracaoEdicao(
+            restrictionsRootDir = tempFolder.newFolder("motor_usecase"),
+            coordinator = coordinator,
+            generator = engine
+        )
+        val useCase = GenerateImageUseCase(coordinator, engine, motorCentral)
 
         val blocked = useCase.execute(
             GenerationRequest(

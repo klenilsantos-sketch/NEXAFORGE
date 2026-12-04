@@ -7,6 +7,7 @@ import android.graphics.Rect
 import android.os.SystemClock
 import android.util.Base64
 import androidx.core.content.ContextCompat
+import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
 import com.nexaforge.studio.core.storage.PrivateImageStorage
 import com.nexaforge.studio.domain.model.BackendRuntimeState
 import com.nexaforge.studio.domain.model.EngineCapabilities
@@ -55,6 +56,9 @@ class MnnGenerationAdapter(
 
     @Volatile
     private var activeModelId: String? = null
+
+    @Volatile
+    private var activeSupportsImg2Img: Boolean = false
 
     override suspend fun inspectCapabilities(): EngineCapabilities = withContext(Dispatchers.IO) {
         val executablePresent = modelStore.isNativeExecutablePresent()
@@ -105,23 +109,52 @@ class MnnGenerationAdapter(
             val msg = "Modelo '$modelId' incompleto. Arquivos ausentes: ${status.missingFiles.joinToString(", ")}"
             _backendState.value = BackendRuntimeState.STOPPED
             BackendRuntimeBus.update(BackendRuntimeState.STOPPED, null, msg)
+            AppDiagnosticsCenter.reportError(
+                title = "Modelo SD 1.5 MNN incompleto ou ausente",
+                whereHappened = "MnnGenerationAdapter.loadModel -> MnnModelStore.inspectModelDirectory",
+                moment = "Carregamento do modelo '$modelId'",
+                whatCaused = msg,
+                triggeringCall = "MnnGenerationAdapter.loadModel(modelId=$modelId)",
+                recentLogs = BackendRuntimeBus.status.value.recentLogs
+            )
             return@withContext LoadResult(false, modelId, BackendRuntimeState.STOPPED, msg)
         }
 
         if (!modelStore.isNativeExecutablePresent()) {
             val msg = "Executável nativo libstable_diffusion_core.so não encontrado no APK."
             _backendState.value = BackendRuntimeState.ERROR
+            AppDiagnosticsCenter.reportError(
+                title = "Binário nativo de inferência ausente",
+                whereHappened = "MnnGenerationAdapter.loadModel -> MnnModelStore.isNativeExecutablePresent",
+                moment = "Verificação do executável C++ antes de iniciar '$modelId'",
+                whatCaused = msg,
+                triggeringCall = "MnnGenerationAdapter.loadModel(modelId=$modelId)",
+                recentLogs = BackendRuntimeBus.status.value.recentLogs
+            )
             return@withContext LoadResult(false, modelId, BackendRuntimeState.ERROR, msg)
         }
 
         if (!modelStore.ensureTokenizerInModelDir(modelId)) {
-            val msg = "Falha ao preparar tokenizer.mtok em ${status.directory.absolutePath}"
+            val msg = "Falha ao preparar tokenizer.json / tokenizer.mtok em ${status.directory.absolutePath}"
             _backendState.value = BackendRuntimeState.ERROR
+            AppDiagnosticsCenter.reportError(
+                title = "Falha ao preparar tokenizador MNN",
+                whereHappened = "MnnGenerationAdapter.loadModel -> MnnModelStore.ensureTokenizerInModelDir",
+                moment = "Preparação dos assets do modelo '$modelId'",
+                whatCaused = msg,
+                triggeringCall = "MnnGenerationAdapter.loadModel(modelId=$modelId)",
+                recentLogs = BackendRuntimeBus.status.value.recentLogs
+            )
             return@withContext LoadResult(false, modelId, BackendRuntimeState.ERROR, msg)
         }
 
         _backendState.value = BackendRuntimeState.STARTING
         if (manageForegroundService) {
+            BackendRuntimeBus.update(
+                BackendRuntimeState.STARTING,
+                modelId,
+                "Iniciando backend MNN para '$modelId'..."
+            )
             ContextCompat.startForegroundService(
                 context,
                 ImageBackendService.createStartIntent(
@@ -134,24 +167,42 @@ class MnnGenerationAdapter(
             )
             val terminal = withTimeoutOrNull(65_000L) {
                 BackendRuntimeBus.status.first {
-                    it.state == BackendRuntimeState.READY ||
+                    (it.state == BackendRuntimeState.READY && it.activeModelId == modelId) ||
                         it.state == BackendRuntimeState.ERROR ||
-                        it.state == BackendRuntimeState.STOPPED
+                        (it.state == BackendRuntimeState.STOPPED && it.activeModelId == null)
                 }
             }
             if (terminal == null || terminal.state != BackendRuntimeState.READY) {
                 val errMsg = terminal?.message ?: "Timeout aguardando backend MNN ficar pronto."
                 _backendState.value = BackendRuntimeState.ERROR
+                AppDiagnosticsCenter.reportError(
+                    title = "Backend MNN não ficou pronto",
+                    whereHappened = "MnnGenerationAdapter.loadModel -> BackendRuntimeBus.status",
+                    moment = "Inicialização do serviço foreground para '$modelId'",
+                    whatCaused = errMsg,
+                    triggeringCall = "MnnGenerationAdapter.loadModel(modelId=$modelId) -> wait READY",
+                    recentLogs = BackendRuntimeBus.status.value.recentLogs
+                )
                 return@withContext LoadResult(false, modelId, BackendRuntimeState.ERROR, errMsg)
             }
         } else {
             if (!checkLoopbackHealth()) {
+                val errMsg = "Endpoint /health indisponível na porta $port."
                 _backendState.value = BackendRuntimeState.ERROR
-                return@withContext LoadResult(false, modelId, BackendRuntimeState.ERROR, "Endpoint /health indisponível na porta $port.")
+                AppDiagnosticsCenter.reportError(
+                    title = "Endpoint local /health inacessível",
+                    whereHappened = "MnnGenerationAdapter.loadModel -> checkLoopbackHealth",
+                    moment = "Conexão HTTP com backend na porta $port",
+                    whatCaused = errMsg,
+                    triggeringCall = "MnnGenerationAdapter.loadModel(modelId=$modelId) -> GET /health",
+                    recentLogs = BackendRuntimeBus.status.value.recentLogs
+                )
+                return@withContext LoadResult(false, modelId, BackendRuntimeState.ERROR, errMsg)
             }
         }
 
         activeModelId = modelId
+        activeSupportsImg2Img = status.vaeEncoderPresent
         _backendState.value = BackendRuntimeState.READY
         val modeNote = if (status.vaeEncoderPresent) {
             "txt2img, img2img e inpaint ativos"
@@ -167,6 +218,7 @@ class MnnGenerationAdapter(
             context.startService(ImageBackendService.createStopIntent(context))
         }
         activeModelId = null
+        activeSupportsImg2Img = false
         _backendState.value = BackendRuntimeState.STOPPED
         BackendRuntimeBus.update(BackendRuntimeState.STOPPED, null, "Modelo descarregado e RAM liberada.")
     }
@@ -178,28 +230,52 @@ class MnnGenerationAdapter(
         coroutineContext.ensureActive()
 
         if (request.selection != null && !request.selection.approved) {
-            return@withContext GenerationResult(
-                success = false,
-                errorMessage = "A seleção precisa ser aprovada antes da geração."
+            val msg = "A seleção precisa ser aprovada antes da geração."
+            AppDiagnosticsCenter.reportRuleBlock(
+                title = "Geração bloqueada: seleção não aprovada",
+                whereHappened = "MnnGenerationAdapter.generate",
+                moment = "Pré-validação de máscara para modo ${request.mode.wireValue}",
+                blockingReason = msg,
+                triggeringCall = "MnnGenerationAdapter.generate(mode=${request.mode.wireValue}, modelId=${request.modelId})"
             )
+            return@withContext GenerationResult(success = false, errorMessage = msg)
         }
 
         val validationError = request.validate(maxCpuEdgePx = 512)
         if (validationError != null) {
+            AppDiagnosticsCenter.reportError(
+                title = "Parâmetros inválidos na requisição de geração",
+                whereHappened = "MnnGenerationAdapter.generate -> GenerationRequest.validate",
+                moment = "Validação de entrada ${request.mode.wireValue} (${request.width}x${request.height}, ${request.steps} steps)",
+                whatCaused = validationError,
+                triggeringCall = "MnnGenerationAdapter.generate(modelId=${request.modelId})"
+            )
             return@withContext GenerationResult(success = false, errorMessage = validationError)
         }
 
         if (request.mode != GenerationMode.TXT2IMG && manageForegroundService) {
             val status = modelStore.inspectModelDirectory(request.modelId)
             if (!status.vaeEncoderPresent) {
-                return@withContext GenerationResult(
-                    success = false,
-                    errorMessage = "Modo ${request.mode.wireValue} exige vae_encoder.mnn instalado em ${status.directory.absolutePath}."
+                val msg = "Modo ${request.mode.wireValue} exige vae_encoder.mnn instalado em ${status.directory.absolutePath}."
+                AppDiagnosticsCenter.reportError(
+                    title = "Codificador VAE ausente para ${request.mode.wireValue}",
+                    whereHappened = "MnnGenerationAdapter.generate -> MnnModelStore.inspectModelDirectory",
+                    moment = "Verificação de pré-requisitos para ${request.mode.wireValue}",
+                    whatCaused = msg,
+                    triggeringCall = "MnnGenerationAdapter.generate(mode=${request.mode.wireValue}, modelId=${request.modelId})"
                 )
+                return@withContext GenerationResult(success = false, errorMessage = msg)
             }
         }
 
-        if (_backendState.value != BackendRuntimeState.READY && !checkLoopbackHealth()) {
+        val needsReload = if (manageForegroundService) {
+            activeModelId != request.modelId ||
+                (request.mode != GenerationMode.TXT2IMG && !activeSupportsImg2Img) ||
+                (_backendState.value != BackendRuntimeState.READY && !checkLoopbackHealth())
+        } else {
+            _backendState.value != BackendRuntimeState.READY && !checkLoopbackHealth()
+        }
+        if (needsReload) {
             val loadRes = loadModel(request.modelId)
             if (!loadRes.success) {
                 return@withContext GenerationResult(success = false, errorMessage = loadRes.message)
@@ -284,6 +360,24 @@ class MnnGenerationAdapter(
             }
 
             val result = finalResult ?: throw IllegalStateException("Stream SSE encerrou sem evento complete.")
+            val savedPath = result.outputImagePath
+            if (savedPath.isNullOrBlank() || !File(savedPath).isFile || File(savedPath).length() == 0L) {
+                AppDiagnosticsCenter.reportExecutionMismatch(
+                    title = "Geração não produziu arquivo de imagem válido",
+                    whereHappened = "MnnGenerationAdapter.generate -> decodeAndSaveOutputImage",
+                    moment = "Finalização da inferência ${request.mode.wireValue} com '${request.modelId}'",
+                    expectedOutcome = "Arquivo PNG/JPEG gravado em disco com bytes da imagem gerada",
+                    actualOutcome = "Arquivo ausente ou vazio em '$savedPath'",
+                    triggeringCall = "MnnGenerationAdapter.generate(mode=${request.mode.wireValue}, modelId=${request.modelId})",
+                    recentLogs = BackendRuntimeBus.status.value.recentLogs
+                )
+                return@withContext GenerationResult(
+                    success = false,
+                    durationMillis = result.durationMillis,
+                    usedSeed = request.seed,
+                    errorMessage = "Falha de integridade: arquivo de saída não foi gravado em disco."
+                )
+            }
             _backendState.value = BackendRuntimeState.READY
             BackendRuntimeBus.update(
                 BackendRuntimeState.READY,
@@ -299,6 +393,15 @@ class MnnGenerationAdapter(
             val msg = e.message ?: "Falha durante geração local."
             _backendState.value = BackendRuntimeState.ERROR
             BackendRuntimeBus.update(BackendRuntimeState.ERROR, activeModelId, msg)
+            AppDiagnosticsCenter.reportError(
+                title = "Erro na geração de imagem (${request.mode.wireValue})",
+                whereHappened = "MnnGenerationAdapter.generate -> HTTP POST 127.0.0.1:$port/generate",
+                moment = "Execução da inferência local para modelo '${request.modelId}' (${request.width}x${request.height}, ${request.steps} steps)",
+                whatCaused = msg,
+                triggeringCall = "MnnGenerationAdapter.generate(mode=${request.mode.wireValue}, modelId=${request.modelId}, seed=${request.seed})",
+                throwable = e,
+                recentLogs = BackendRuntimeBus.status.value.recentLogs
+            )
             GenerationResult(success = false, durationMillis = SystemClock.elapsedRealtime() - startedAt, errorMessage = msg)
         } finally {
             activeConnection = null
@@ -346,32 +449,36 @@ class MnnGenerationAdapter(
             !request.inputImagePath.isNullOrBlank() &&
             request.maskBase64.isNotBlank()
         ) {
-            runCatching {
-                val origBmp = BitmapFactory.decodeFile(request.inputImagePath)
-                val genBmp = BitmapFactory.decodeByteArray(rawDecodedBytes, 0, rawDecodedBytes.size)
-                val maskBytes = Base64.decode(request.maskBase64, Base64.DEFAULT)
-                val maskBmp = BitmapFactory.decodeByteArray(maskBytes, 0, maskBytes.size)
-                if (origBmp != null && genBmp != null && maskBmp != null) {
-                    val blended = InpaintBlendUtils.blendInpaintResult(
-                        originalBitmap = origBmp,
-                        cropRect = Rect(0, 0, origBmp.width, origBmp.height),
-                        maskBitmap = maskBmp,
-                        resultBitmap = genBmp
-                    )
+            val maxDecodeEdge = maxOf(request.width, request.height, 1024)
+            val origBmp = GenerationRequestMapper.decodeOrientedBitmap(
+                File(request.inputImagePath),
+                maxEdge = maxDecodeEdge
+            )
+            val genBmp = BitmapFactory.decodeByteArray(rawDecodedBytes, 0, rawDecodedBytes.size)
+            val maskBytes = Base64.decode(request.maskBase64, Base64.DEFAULT)
+            val maskBmp = BitmapFactory.decodeByteArray(maskBytes, 0, maskBytes.size)
+            try {
+                require(genBmp != null && maskBmp != null) {
+                    "Não foi possível decodificar imagem gerada ou máscara para composição final de inpaint."
+                }
+                val blended = InpaintBlendUtils.blendInpaintResult(
+                    originalBitmap = origBmp,
+                    cropRect = Rect(0, 0, origBmp.width, origBmp.height),
+                    maskBitmap = maskBmp,
+                    resultBitmap = genBmp
+                )
+                try {
                     val baos = ByteArrayOutputStream()
                     blended.compress(Bitmap.CompressFormat.PNG, 100, baos)
-                    blended.recycle()
-                    origBmp.recycle()
-                    genBmp.recycle()
-                    maskBmp.recycle()
                     baos.toByteArray()
-                } else {
-                    origBmp?.recycle()
-                    genBmp?.recycle()
-                    maskBmp?.recycle()
-                    rawDecodedBytes
+                } finally {
+                    blended.recycle()
                 }
-            }.getOrDefault(rawDecodedBytes)
+            } finally {
+                origBmp.recycle()
+                genBmp?.recycle()
+                maskBmp?.recycle()
+            }
         } else {
             rawDecodedBytes
         }

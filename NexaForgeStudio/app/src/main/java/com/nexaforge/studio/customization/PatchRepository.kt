@@ -75,9 +75,21 @@ data class PatchImportResult(
     val message: String
 )
 
-class PatchRepository(private val workspaceRoot: File) {
+class PatchRepository(
+    private val workspaceRoot: File,
+    private val realSourceLoader: ((String) -> String?)? = null
+) {
 
-    constructor(context: Context) : this(File(context.filesDir, "nexaforge_customization"))
+    constructor(context: Context) : this(
+        workspaceRoot = File(context.filesDir, "nexaforge_customization"),
+        realSourceLoader = { relativePath ->
+            runCatching {
+                context.assets.open("customization_sources/$relativePath")
+                    .bufferedReader(Charsets.UTF_8)
+                    .use { it.readText() }
+            }.getOrNull()
+        }
+    )
 
     private val activeDir = File(workspaceRoot, "active")
     private val draftsDir = File(workspaceRoot, "drafts")
@@ -117,7 +129,7 @@ class PatchRepository(private val workspaceRoot: File) {
         val activeContent = if (activeFile.exists() && activeFile.isFile) {
             activeFile.readText(Charsets.UTF_8)
         } else {
-            entry.defaultContent
+            resolveRealBaselineContent(entry)
         }
         val draftContent = if (draftFile.exists() && draftFile.isFile) {
             draftFile.readText(Charsets.UTF_8)
@@ -391,10 +403,27 @@ class PatchRepository(private val workspaceRoot: File) {
             ?: throw IllegalArgumentException("Arquivo não encontrado no catálogo: $relativePath")
         return applyChange(
             relativePath = entry.relativePath,
-            newContent = entry.defaultContent,
+            newContent = resolveRealBaselineContent(entry),
             author = author,
             reason = "Restauração da versão original de referência (baseline)"
         )
+    }
+
+    private fun resolveRealBaselineContent(entry: CatalogFileEntry): String {
+        val customLoaded = realSourceLoader?.invoke(entry.relativePath)
+        if (!customLoaded.isNullOrBlank()) return customLoaded
+
+        val diskCandidates = listOf(
+            File(entry.relativePath),
+            File("NexaForgeStudio/${entry.relativePath}")
+        )
+        diskCandidates.firstOrNull { it.isFile && it.canRead() }?.let { file ->
+            runCatching { file.readText(Charsets.UTF_8) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { return it }
+        }
+        return entry.defaultContent
     }
 
     fun exportPatchBundle(
@@ -676,7 +705,7 @@ class PatchRepository(private val workspaceRoot: File) {
         val list = mutableListOf<CatalogFileEntry>()
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
-            val module = SourceModule.entries.firstOrNull { it.name == o.optString("module") } ?: SourceModule.DOCS
+            val module = SourceModule.entries.firstOrNull { it.name == o.optString("module") } ?: SourceModule.FUNCOES
             val language = SourceLanguage.entries.firstOrNull { it.name == o.optString("language") } ?: SourceLanguage.MARKDOWN
             val reload = ReloadNature.entries.firstOrNull { it.name == o.optString("reloadNature") } ?: ReloadNature.HOT_EDITABLE_ASSET
             list += CatalogFileEntry(

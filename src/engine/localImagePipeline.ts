@@ -3,6 +3,7 @@ import {
   RefinementSummaryReport,
   RestrictionProfileConfig,
 } from '../components/PhonePreviewTypes';
+import { reportWebDiagnosticError, reportWebExecutionMismatch } from './diagnosticsBus';
 
 export interface ParsedWeightedToken {
   term: string;
@@ -637,7 +638,15 @@ export async function runLocalIa2MaskRefinement(
 export async function fetchLocalInferenceStatus(): Promise<LocalInferenceStatus> {
   const res = await fetch('/api/inference/status');
   if (!res.ok) {
-    throw new Error(`Falha ao consultar motores neurais locais (HTTP ${res.status}).`);
+    const msg = `Falha ao consultar motores neurais locais (HTTP ${res.status}).`;
+    reportWebDiagnosticError({
+      title: 'Falha ao consultar motores locais',
+      whereHappened: 'localImagePipeline.ts -> fetchLocalInferenceStatus (/api/inference/status)',
+      moment: 'Verificação de disponibilidade dos pesos ONNX locais',
+      whatCaused: msg,
+      triggeringCall: 'fetchLocalInferenceStatus()',
+    });
+    throw new Error(msg);
   }
   return res.json();
 }
@@ -674,7 +683,16 @@ export async function runLocalAiImageGeneration(
 ): Promise<LocalGenerationOutput> {
   const resCheck = evaluateRestrictionsLocal(params.positivePrompt, params.restrictionProfile);
   if (!resCheck.allowed) {
-    throw new Error(resCheck.blockingReason || 'Prompt bloqueado pelo perfil de restrições.');
+    const reason = resCheck.blockingReason || 'Prompt bloqueado pelo perfil de restrições.';
+    reportWebDiagnosticError({
+      title: 'Solicitação bloqueada pelas restrições',
+      whereHappened: 'localImagePipeline.ts -> evaluateRestrictionsLocal (1ª IA)',
+      moment: `Validação pré-inferência no modo ${params.mode}`,
+      whatCaused: reason,
+      triggeringCall: `runLocalAiImageGeneration(mode=${params.mode}, profile=${params.restrictionProfile.id})`,
+      severity: 'Bloqueio por Regra / Validação',
+    });
+    throw new Error(reason);
   }
 
   onProgress?.(0.15, '1ª IA Local • Preparando tensores e máscara na CPU...');
@@ -724,11 +742,30 @@ export async function runLocalAiImageGeneration(
   });
 
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok || !payload?.ok || !payload?.imageDataUrl) {
-    throw new Error(
+  if (!response.ok || !payload?.ok) {
+    const msg =
       payload?.error ||
-        `Erro na inferência neural local (HTTP ${response.status}). Nenhum peso falso foi usado.`
-    );
+      `Erro na inferência neural local (HTTP ${response.status}). Nenhum peso falso foi usado.`;
+    reportWebDiagnosticError({
+      title: 'Erro na geração de imagem (1ª IA)',
+      whereHappened: 'localImagePipeline.ts -> runLocalAiImageGeneration (/api/inference/generate)',
+      moment: `Execução neural local no modo ${params.mode} (motor ${params.engine || 'auto'})`,
+      whatCaused: msg,
+      triggeringCall: `POST /api/inference/generate (mode=${params.mode}, steps=${params.steps}, seed=${params.seed})`,
+    });
+    throw new Error(msg);
+  }
+  if (!payload?.imageDataUrl) {
+    const msg = 'O motor retornou OK, mas não entregou imageDataUrl de saída.';
+    reportWebExecutionMismatch({
+      title: 'Geração concluiu sem imagem de saída',
+      whereHappened: 'localImagePipeline.ts -> runLocalAiImageGeneration (/api/inference/generate)',
+      moment: `Pós-processamento da resposta no modo ${params.mode}`,
+      expectedOutcome: 'imageDataUrl preenchido com a imagem gerada',
+      actualOutcome: 'payload.imageDataUrl vazio ou ausente',
+      triggeringCall: `POST /api/inference/generate (mode=${params.mode}, engine=${payload?.engineUsed ?? params.engine ?? 'auto'})`,
+    });
+    throw new Error(msg);
   }
 
   onProgress?.(1.0, `1ª IA concluída (${payload.engineUsed}) — sessão ONNX liberada`);
@@ -759,7 +796,16 @@ export async function runSecondaryAiPass(
 ): Promise<LocalGenerationOutput> {
   const resCheck = evaluateRestrictionsLocal(params.positivePrompt, params.restrictionProfile);
   if (!resCheck.allowed) {
-    throw new Error(resCheck.blockingReason || 'Prompt bloqueado pelo perfil de restrições.');
+    const reason = resCheck.blockingReason || 'Prompt bloqueado pelo perfil de restrições.';
+    reportWebDiagnosticError({
+      title: '2ª IA bloqueada pelas restrições',
+      whereHappened: 'localImagePipeline.ts -> evaluateRestrictionsLocal (2ª IA)',
+      moment: `Validação pré-refino no modo ${params.mode}`,
+      whatCaused: reason,
+      triggeringCall: `runSecondaryAiPass(mode=${params.mode}, profile=${params.restrictionProfile.id})`,
+      severity: 'Bloqueio por Regra / Validação',
+    });
+    throw new Error(reason);
   }
 
   onProgress?.(0.2, 'Liberando 1ª IA e executando 2ª IA sequencial em CPU...');
@@ -803,11 +849,30 @@ export async function runSecondaryAiPass(
   });
 
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok || !payload?.ok || !payload?.imageDataUrl) {
-    throw new Error(
+  if (!response.ok || !payload?.ok) {
+    const msg =
       payload?.error ||
-        `Erro na 2ª passagem neural local (HTTP ${response.status}).`
-    );
+      `Erro na 2ª passagem neural local (HTTP ${response.status}).`;
+    reportWebDiagnosticError({
+      title: 'Erro na execução da 2ª IA',
+      whereHappened: 'localImagePipeline.ts -> runSecondaryAiPass (/api/inference/refine)',
+      moment: `Passagem sequencial da 2ª IA (anterior=${params.previousEngine ?? 'desconhecido'})`,
+      whatCaused: msg,
+      triggeringCall: `POST /api/inference/refine (mode=${params.mode}, seed=${params.seed})`,
+    });
+    throw new Error(msg);
+  }
+  if (!payload?.imageDataUrl) {
+    const msg = 'A 2ª IA retornou OK sem entregar imageDataUrl refinado.';
+    reportWebExecutionMismatch({
+      title: '2ª IA concluiu sem imagem refinada',
+      whereHappened: 'localImagePipeline.ts -> runSecondaryAiPass (/api/inference/refine)',
+      moment: `Retorno da 2ª passagem neural (${params.mode})`,
+      expectedOutcome: 'imageDataUrl refinado não vazio',
+      actualOutcome: 'payload.imageDataUrl vazio ou ausente',
+      triggeringCall: `POST /api/inference/refine (mode=${params.mode})`,
+    });
+    throw new Error(msg);
   }
 
   onProgress?.(1.0, `2ª IA concluída (${payload.engineUsed}) — RAM liberada`);

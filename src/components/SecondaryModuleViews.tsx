@@ -43,6 +43,7 @@ import {
 } from './PhonePreviewTypes';
 import { importImageFileToCanvas } from './imageProcessingWeb';
 import { StatusStrip } from './ScreenCatalogViews';
+import { openWebDiagnosticsHistory, reportWebDiagnosticError } from '../engine/diagnosticsBus';
 
 interface CommonViewProps {
   onNavigate: (route: ScreenRoute) => void;
@@ -501,7 +502,16 @@ export const VehicleDetailsView: React.FC<VehicleDetailsViewProps> = ({
       setActivePhotoIndex(vehicle.photos.length);
       onActionNotice(`Foto adicionada à galeria de ${vehicle.brand} ${vehicle.model}.`);
     } catch (err) {
-      onActionNotice(err instanceof Error ? err.message : 'Erro ao carregar foto do veículo.');
+      const msg = err instanceof Error ? err.message : 'Erro ao carregar foto do veículo.';
+      reportWebDiagnosticError({
+        title: 'Falha ao anexar foto do veículo',
+        whereHappened: 'SecondaryModuleViews.tsx -> VehicleDetailsView.handlePhotoUpload',
+        moment: `Anexo de imagem para ${vehicle.brand} ${vehicle.model}`,
+        whatCaused: msg,
+        triggeringCall: `importImageFileToCanvas(${file.name}, 1400)`,
+        error: err,
+      });
+      onActionNotice(msg);
     } finally {
       setIsImportingPhoto(false);
     }
@@ -1239,12 +1249,31 @@ export const SettingsView: React.FC<CommonViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ modelId, action }),
       });
-      const data = await resp.json();
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const errMsg = data?.error || `Erro HTTP ${resp.status} ao consultar/baixar modelo.`;
+        reportWebDiagnosticError({
+          title: 'Falha ao preparar modelo local',
+          whereHappened: 'SecondaryModuleViews.tsx -> SettingsView.handleModelAction',
+          moment: `Ação "${action}" para o modelo "${modelId}"`,
+          whatCaused: errMsg,
+          triggeringCall: `POST /api/models/download (modelId=${modelId}, action=${action})`,
+        });
+      }
       const msg = data.message || data.error || 'Concluído.';
       setModelFeedback((prev) => ({ ...prev, [modelId]: msg }));
       onActionNotice(msg);
       await loadModelCatalog();
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao consultar fonte pública gratuita do modelo.';
+      reportWebDiagnosticError({
+        title: 'Erro de comunicação ao baixar modelo',
+        whereHappened: 'SecondaryModuleViews.tsx -> SettingsView.handleModelAction',
+        moment: `Ação "${action}" para o modelo "${modelId}"`,
+        whatCaused: msg,
+        triggeringCall: `POST /api/models/download (modelId=${modelId}, action=${action})`,
+        error: err,
+      });
       onActionNotice('Erro ao consultar fonte pública gratuita do modelo.');
     } finally {
       setBusyModelId(null);
@@ -1418,6 +1447,15 @@ export const SettingsView: React.FC<CommonViewProps> = ({
           <span>Central de Personalização (Catálogo e Código)</span>
           <Sparkles className="h-4 w-4" />
         </button>
+
+        <button
+          type="button"
+          onClick={openWebDiagnosticsHistory}
+          className="flex w-full items-center justify-between rounded-xl border border-red-200 bg-red-50/70 px-4 py-2.5 text-left text-xs font-semibold text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300"
+        >
+          <span>Diagnóstico e relatórios de erro</span>
+          <ClipboardList className="h-4 w-4" />
+        </button>
       </div>
     </div>
   );
@@ -1550,7 +1588,16 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
       if (Array.isArray(data.groups)) {
         setGroups(data.groups);
       }
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao carregar catálogo da Central de Personalização.';
+      reportWebDiagnosticError({
+        title: 'Falha ao carregar catálogo de código',
+        whereHappened: 'SecondaryModuleViews.tsx -> CustomizationView.fetchCatalog',
+        moment: 'Carregamento inicial da Central de Personalização',
+        whatCaused: msg,
+        triggeringCall: 'GET /api/customization/catalog',
+        error: err,
+      });
       onActionNotice('Erro ao carregar catálogo da Central de Personalização.');
     } finally {
       setIsLoading(false);
@@ -1571,7 +1618,16 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
       setSelectedItem(data);
       setEditorCode(data.code || '');
     } catch (err) {
-      onActionNotice(err instanceof Error ? err.message : 'Erro ao abrir item.');
+      const msg = err instanceof Error ? err.message : 'Erro ao abrir item.';
+      reportWebDiagnosticError({
+        title: 'Falha ao abrir arquivo na Central',
+        whereHappened: 'SecondaryModuleViews.tsx -> CustomizationView.openItemEditor',
+        moment: `Abertura do item "${itemId}" no editor de código`,
+        whatCaused: msg,
+        triggeringCall: `GET /api/customization/item?id=${itemId}`,
+        error: err,
+      });
+      onActionNotice(msg);
     } finally {
       setIsLoading(false);
     }
@@ -1596,7 +1652,17 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
       await fetchCatalog();
       await openItemEditor(selectedItem.id);
     } catch (err) {
-      onActionNotice(err instanceof Error ? err.message : 'Erro ao salvar código.');
+      const msg = err instanceof Error ? err.message : 'Erro ao salvar código.';
+      reportWebDiagnosticError({
+        title: 'Falha ao validar/salvar código',
+        whereHappened: 'SecondaryModuleViews.tsx -> CustomizationView.handleSaveCode',
+        moment: `Validação e salvamento de "${selectedItem.id}"`,
+        whatCaused: msg,
+        triggeringCall: `POST /api/customization/save (id=${selectedItem.id})`,
+        error: err,
+        severity: msg.toLowerCase().includes('bloque') ? 'Bloqueio por Regra / Validação' : 'Erro de Execução',
+      });
+      onActionNotice(msg);
     } finally {
       setIsLoading(false);
     }
@@ -1641,7 +1707,17 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
       setSelectedItem(null);
       await fetchCatalog();
     } catch (err) {
-      onActionNotice(err instanceof Error ? err.message : 'Erro ao excluir código.');
+      const msg = err instanceof Error ? err.message : 'Erro ao excluir código.';
+      reportWebDiagnosticError({
+        title: 'Falha ao excluir item personalizado',
+        whereHappened: 'SecondaryModuleViews.tsx -> CustomizationView.handleDeleteItem',
+        moment: `Exclusão do item "${selectedItem.id}"`,
+        whatCaused: msg,
+        triggeringCall: `POST /api/customization/delete (id=${selectedItem.id})`,
+        error: err,
+        severity: 'Bloqueio por Regra / Validação',
+      });
+      onActionNotice(msg);
     } finally {
       setIsLoading(false);
     }
@@ -1662,7 +1738,16 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
       await fetchCatalog();
       await openItemEditor(selectedItem.id);
     } catch (err) {
-      onActionNotice(err instanceof Error ? err.message : 'Erro ao restaurar versão.');
+      const msg = err instanceof Error ? err.message : 'Erro ao restaurar versão.';
+      reportWebDiagnosticError({
+        title: 'Falha ao restaurar versão (rollback)',
+        whereHappened: 'SecondaryModuleViews.tsx -> CustomizationView.handleRollbackItem',
+        moment: `Rollback de "${selectedItem.id}" (${versionId ?? 'anterior'})`,
+        whatCaused: msg,
+        triggeringCall: `POST /api/customization/rollback (id=${selectedItem.id})`,
+        error: err,
+      });
+      onActionNotice(msg);
     } finally {
       setIsLoading(false);
     }
@@ -1694,7 +1779,16 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
       setSelectedGroupId(targetCatalogId);
       if (data.id) await openItemEditor(data.id);
     } catch (err) {
-      onActionNotice(err instanceof Error ? err.message : 'Falha ao criar função.');
+      const msg = err instanceof Error ? err.message : 'Falha ao criar função.';
+      reportWebDiagnosticError({
+        title: 'Falha ao criar nova função',
+        whereHappened: 'SecondaryModuleViews.tsx -> CustomizationView.handleCreateFunction',
+        moment: `Criação de "${newFnName || 'sem nome'}" no catálogo "${targetCatalogId}"`,
+        whatCaused: msg,
+        triggeringCall: `POST /api/customization/create (catalogId=${targetCatalogId})`,
+        error: err,
+      });
+      onActionNotice(msg);
     } finally {
       setIsLoading(false);
     }
@@ -1707,7 +1801,7 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
   ) => {
     onUpdateRestrictions(nextActiveId, nextProfiles);
     try {
-      await fetch('/api/customization/restrictions', {
+      const resp = await fetch('/api/customization/restrictions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1715,8 +1809,26 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
           profiles: nextProfiles,
         }),
       });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        reportWebDiagnosticError({
+          title: 'Falha ao persistir regras de restrição',
+          whereHappened: 'SecondaryModuleViews.tsx -> CustomizationView.persistRestrictions',
+          moment: `Atualização das restrições do perfil "${nextActiveId}"`,
+          whatCaused: errData?.error || `Servidor retornou HTTP ${resp.status}.`,
+          triggeringCall: `POST /api/customization/restrictions (profile=${nextActiveId})`,
+        });
+      }
       onActionNotice(noticeMsg);
-    } catch {
+    } catch (err) {
+      reportWebDiagnosticError({
+        title: 'Erro de comunicação ao salvar restrições',
+        whereHappened: 'SecondaryModuleViews.tsx -> CustomizationView.persistRestrictions',
+        moment: `Persistência de restrições (${nextActiveId})`,
+        whatCaused: err instanceof Error ? err.message : 'Falha de rede ao salvar restrições.',
+        triggeringCall: `POST /api/customization/restrictions (profile=${nextActiveId})`,
+        error: err,
+      });
       onActionNotice('Restrições aplicadas na sessão.');
     }
   };

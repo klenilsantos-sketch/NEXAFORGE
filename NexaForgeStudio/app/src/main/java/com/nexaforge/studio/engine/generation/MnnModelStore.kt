@@ -1,6 +1,7 @@
 package com.nexaforge.studio.engine.generation
 
 import android.content.Context
+import org.json.JSONObject
 import java.io.File
 
 data class ModelDirectoryStatus(
@@ -15,15 +16,29 @@ data class ModelDirectoryStatus(
         get() = isReady && vaeEncoderPresent
 }
 
+data class EngineRequirementsInspection(
+    val installedModelIds: List<String>,
+    val img2imgReadyModelIds: List<String>,
+    val nativeExecutablePresent: Boolean,
+    val tokenizerAssetPresent: Boolean
+)
+
 /**
- * Gerencia a leitura honesta dos modelos SD 1.5 MNN em armazenamento privado.
- * Nunca inventa pesos nem retorna pronto se os arquivos .mnn reais não estiverem presentes.
+ * Gerencia a leitura e validação honesta dos modelos SD 1.5 MNN em armazenamento privado.
+ * Nunca inventa pesos nem retorna pronto se os arquivos .mnn/.bin/tokenizer reais não estiverem presentes e íntegros.
  */
 class MnnModelStore(
     private val context: Context,
     private val rootModelsDir: File = File(context.filesDir, "models/sd15")
 ) {
-    private val tokenizerAssetPath = "mnn_sd15_tokenizer/tokenizer.mtok"
+    private val tokenizerJsonAssetPath = "mnn_sd15_tokenizer/tokenizer.json"
+    private val tokenizerMtokAssetPath = "mnn_sd15_tokenizer/tokenizer.mtok"
+
+    companion object {
+        private const val MIN_POS_EMB_BYTES = 100L * 1024L
+        private const val MIN_TOKEN_EMB_BYTES = 1024L * 1024L
+        private const val MIN_TOKENIZER_JSON_BYTES = 1024L
+    }
 
     fun getModelsRootDir(): File = rootModelsDir.apply { mkdirs() }
 
@@ -43,17 +58,25 @@ class MnnModelStore(
     }
 
     fun isTokenizerAssetPresent(): Boolean {
-        val bundledPresent = runCatching {
-            context.assets.open(tokenizerAssetPath).use { it.available() > 0 }
-        }.getOrDefault(false)
-        if (bundledPresent) return true
+        if (hasBundledTokenizerJsonAsset() || hasBundledMtokAsset()) return true
         val root = getModelsRootDir()
         return root.listFiles()?.any { dir ->
             dir.isDirectory && (
-                isNonEmptyFile(File(dir, "tokenizer.json")) ||
+                isValidTokenizerJson(File(dir, "tokenizer.json")) ||
                     isNonEmptyFile(File(dir, "tokenizer.mtok"))
                 )
         } ?: false
+    }
+
+    fun inspectRequirements(): EngineRequirementsInspection {
+        val installed = listInstalledModelIds()
+        val img2imgReady = installed.filter { inspectModelDirectory(it).supportsImg2Img }
+        return EngineRequirementsInspection(
+            installedModelIds = installed,
+            img2imgReadyModelIds = img2imgReady,
+            nativeExecutablePresent = isNativeExecutablePresent(),
+            tokenizerAssetPresent = isTokenizerAssetPresent()
+        )
     }
 
     fun listInstalledModelIds(): List<String> {
@@ -105,24 +128,13 @@ class MnnModelStore(
 
         if (hasClipV2) {
             validateExternalWeightIfStub(dir, "clip_v2.mnn", missing)
-            if (!isNonEmptyFile(File(dir, "pos_emb.bin"))) missing += "pos_emb.bin"
-            if (!isNonEmptyFile(File(dir, "token_emb.bin"))) missing += "token_emb.bin"
-            if (!isNonEmptyFile(File(dir, "tokenizer.json"))) missing += "tokenizer.json"
-        } else if (hasLegacyClip) {
-            if (!isNonEmptyFile(File(dir, "tokenizer.json")) &&
-                !isNonEmptyFile(File(dir, "tokenizer.mtok")) &&
-                !hasBundledMtokAsset()
-            ) {
-                missing += "tokenizer.json (ou tokenizer.mtok)"
-            }
-            if (!isNonEmptyFile(File(dir, "pos_emb.bin"))) missing += "pos_emb.bin"
-            if (!isNonEmptyFile(File(dir, "token_emb.bin"))) missing += "token_emb.bin"
-        } else {
+        } else if (!hasLegacyClip) {
             missing += "clip_v2.mnn"
-            if (!isNonEmptyFile(File(dir, "pos_emb.bin"))) missing += "pos_emb.bin"
-            if (!isNonEmptyFile(File(dir, "token_emb.bin"))) missing += "token_emb.bin"
-            if (!isNonEmptyFile(File(dir, "tokenizer.json"))) missing += "tokenizer.json"
         }
+
+        validateBinaryWeightFile(dir, "pos_emb.bin", MIN_POS_EMB_BYTES, missing)
+        validateBinaryWeightFile(dir, "token_emb.bin", MIN_TOKEN_EMB_BYTES, missing)
+        validateTokenizerPresence(dir, allowBundledJsonFallback = true, missing = missing)
 
         val missingImg2Img = mutableListOf<String>()
         val vaeEncoder = File(dir, "vae_encoder.mnn")
@@ -146,21 +158,89 @@ class MnnModelStore(
     fun ensureTokenizerInModelDir(modelId: String): Boolean {
         val dir = getModelDir(modelId)
         if (!dir.isDirectory) return false
-        if (isNonEmptyFile(File(dir, "tokenizer.json"))) return true
-        val target = File(dir, "tokenizer.mtok")
-        if (isNonEmptyFile(target)) return true
-        return runCatching {
-            context.assets.open(tokenizerAssetPath).use { input ->
-                target.outputStream().use { output -> input.copyTo(output) }
+
+        val jsonTarget = File(dir, "tokenizer.json")
+        if (!isValidTokenizerJson(jsonTarget) && hasBundledTokenizerJsonAsset()) {
+            runCatching {
+                context.assets.open(tokenizerJsonAssetPath).use { input ->
+                    jsonTarget.outputStream().use { output -> input.copyTo(output) }
+                }
             }
-            isNonEmptyFile(target)
+        }
+
+        val mtokTarget = File(dir, "tokenizer.mtok")
+        if (!isNonEmptyFile(mtokTarget) && hasBundledMtokAsset()) {
+            runCatching {
+                context.assets.open(tokenizerMtokAssetPath).use { input ->
+                    mtokTarget.outputStream().use { output -> input.copyTo(output) }
+                }
+            }
+        }
+
+        return isValidTokenizerJson(jsonTarget) || isNonEmptyFile(mtokTarget)
+    }
+
+    private fun validateTokenizerPresence(
+        dir: File,
+        allowBundledJsonFallback: Boolean,
+        missing: MutableList<String>
+    ) {
+        val jsonFile = File(dir, "tokenizer.json")
+        if (jsonFile.exists()) {
+            if (!isValidTokenizerJson(jsonFile)) {
+                missing += "tokenizer.json (arquivo corrompido ou JSON inválido)"
+            }
+            return
+        }
+        if (allowBundledJsonFallback && hasBundledTokenizerJsonAsset()) {
+            return
+        }
+        missing += "tokenizer.json"
+    }
+
+    private fun validateBinaryWeightFile(
+        dir: File,
+        fileName: String,
+        minBytes: Long,
+        missing: MutableList<String>
+    ) {
+        val file = File(dir, fileName)
+        if (!isNonEmptyFile(file)) {
+            missing += fileName
+        } else if (file.length() < minBytes) {
+            missing += "$fileName (tamanho inesperado: ${file.length()} bytes)"
+        }
+    }
+
+    private fun isValidTokenizerJson(file: File): Boolean {
+        if (!file.isFile || file.length() < MIN_TOKENIZER_JSON_BYTES) return false
+        return runCatching {
+            val prefixBytes = ByteArray(256)
+            val count = file.inputStream().use { it.read(prefixBytes) }
+            if (count <= 0) return false
+            val prefix = String(prefixBytes, 0, count, Charsets.UTF_8).trimStart()
+            if (!prefix.startsWith("{")) return false
+            if (file.length() <= 6L * 1024L * 1024L) {
+                val obj = JSONObject(file.readText(Charsets.UTF_8))
+                obj.has("model") || obj.has("added_tokens")
+            } else {
+                true
+            }
         }.getOrDefault(false)
     }
 
     private fun isNonEmptyFile(file: File): Boolean = file.isFile && file.length() > 0L
 
+    private fun hasBundledTokenizerJsonAsset(): Boolean = runCatching {
+        context.assets.open(tokenizerJsonAssetPath).use { input ->
+            val buf = ByteArray(32)
+            val n = input.read(buf)
+            n > 0 && String(buf, 0, n, Charsets.UTF_8).trimStart().startsWith("{")
+        }
+    }.getOrDefault(false)
+
     private fun hasBundledMtokAsset(): Boolean = runCatching {
-        context.assets.open(tokenizerAssetPath).use { it.available() > 0 }
+        context.assets.open(tokenizerMtokAssetPath).use { it.available() > 0 }
     }.getOrDefault(false)
 
     private fun validateMnnWithOptionalExternalWeight(

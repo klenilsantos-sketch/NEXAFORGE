@@ -53,6 +53,8 @@ import {
   VehicleSettingsView,
 } from './components/SecondaryModuleViews';
 import { computeSha256Hex } from './components/imageProcessingWeb';
+import { DiagnosticReportModal } from './components/DiagnosticReportModal';
+import { openWebDiagnosticsHistory, reportWebDiagnosticError } from './engine/diagnosticsBus';
 
 const INITIAL_VEHICLES: VehicleListing[] = [
   {
@@ -312,6 +314,40 @@ export default function App() {
         }
       })
       .catch(() => {});
+
+    const onWindowError = (ev: ErrorEvent) => {
+      if (!ev.message || ev.message.includes('ResizeObserver')) return;
+      reportWebDiagnosticError({
+        title: 'Erro inesperado em tempo de execução',
+        whereHappened: ev.filename ? `${ev.filename}:${ev.lineno}:${ev.colno}` : 'window.onerror',
+        moment: 'Execução da interface web do NexaForge Studio',
+        whatCaused: ev.message,
+        triggeringCall: 'Evento global window.onerror',
+        error: ev.error,
+        severity: 'Falha Inesperada',
+      });
+    };
+
+    const onUnhandledRejection = (ev: PromiseRejectionEvent) => {
+      const reason = ev.reason;
+      const msg = reason instanceof Error ? reason.message : String(reason || 'Promise rejeitada sem tratamento');
+      reportWebDiagnosticError({
+        title: 'Falha assíncrona não tratada',
+        whereHappened: 'window.onunhandledrejection',
+        moment: 'Operação assíncrona em segundo plano',
+        whatCaused: msg,
+        triggeringCall: 'Promise rejeitada sem catch',
+        error: reason,
+        severity: 'Falha Inesperada',
+      });
+    };
+
+    window.addEventListener('error', onWindowError);
+    window.addEventListener('unhandledrejection', onUnhandledRejection);
+    return () => {
+      window.removeEventListener('error', onWindowError);
+      window.removeEventListener('unhandledrejection', onUnhandledRejection);
+    };
   }, []);
 
   const currentRoute = historyStack[historyStack.length - 1];
@@ -543,7 +579,14 @@ export default function App() {
     }
   };
 
-  const studioSecondaryActions = getStudioSecondaryActions();
+  const studioSecondaryActions: SecondaryAction[] = [
+    ...getStudioSecondaryActions(),
+    {
+      id: 'diagnostics_reports',
+      label: 'Relatórios de erro',
+      onSelect: () => openWebDiagnosticsHistory(),
+    },
+  ];
 
   if (isStoreArea) {
     return (
@@ -812,6 +855,7 @@ export default function App() {
             })}
           </nav>
         </div>
+        <DiagnosticReportModal />
       </div>
     );
   }
@@ -1196,6 +1240,7 @@ export default function App() {
             </div>
           </div>
         )}
+        <DiagnosticReportModal />
       </div>
     </div>
   );

@@ -1,6 +1,7 @@
 package com.nexaforge.studio
 
 import android.app.Application
+import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
 import com.nexaforge.studio.core.storage.PrivateImageStorage
 import com.nexaforge.studio.customization.PatchRepository
 import com.nexaforge.studio.data.db.NexaDatabase
@@ -9,8 +10,10 @@ import com.nexaforge.studio.data.repository.ProjectRepository
 import com.nexaforge.studio.domain.usecase.GenerateImageUseCase
 import com.nexaforge.studio.domain.usecase.RefineSelectionUseCase
 import com.nexaforge.studio.domain.usecase.RunSelectionUseCase
+import com.nexaforge.studio.engine.core.MotorCentralGeracaoEdicao
 import com.nexaforge.studio.engine.generation.GenerationRequestMapper
 import com.nexaforge.studio.engine.generation.ImageGenerationEngine
+import com.nexaforge.studio.engine.generation.InpaintBlendUtils
 import com.nexaforge.studio.engine.generation.MnnGenerationAdapter
 import com.nexaforge.studio.engine.generation.MnnModelDownloader
 import com.nexaforge.studio.engine.generation.MnnModelStore
@@ -21,7 +24,7 @@ import com.nexaforge.studio.engine.segmentation.LocalEdgeMattingRefiner
 import com.nexaforge.studio.engine.segmentation.MlKitSegmentationEngine
 import com.nexaforge.studio.engine.segmentation.SegmentationRepository
 import com.nexaforge.studio.feature.vehicles.VehicleShowcaseRepository
-import com.nexaforge.studio.restrictions.RestrictionsManager
+import com.nexaforge.studio.prompt.PromptWeightEditor
 
 class NexaForgeApp : Application() {
 
@@ -37,7 +40,6 @@ class NexaForgeApp : Application() {
     val preferencesStore: AppPreferencesStore by lazy { AppPreferencesStore(this) }
     val privateImageStorage: PrivateImageStorage by lazy { PrivateImageStorage(this) }
     val patchRepository: PatchRepository by lazy { PatchRepository(this) }
-    val restrictionsManager: RestrictionsManager by lazy { RestrictionsManager(this) }
     val vehicleShowcaseRepository: VehicleShowcaseRepository by lazy { VehicleShowcaseRepository(this) }
     val engineResourceManager: EngineResourceManager by lazy { EngineResourceManager() }
     val aiPipelineCoordinator: AiPipelineCoordinator by lazy {
@@ -112,11 +114,23 @@ class NexaForgeApp : Application() {
         )
     }
 
+    val motorCentral: MotorCentralGeracaoEdicao by lazy {
+        MotorCentralGeracaoEdicao(
+            context = this,
+            coordinator = aiPipelineCoordinator,
+            generator = imageGenerationEngine,
+            modelStore = mnnModelStore,
+            requestMapper = generationRequestMapper,
+            segmentationRepository = segmentationRepository,
+            privateImageStorage = privateImageStorage
+        )
+    }
+
     val generateImageUseCase: GenerateImageUseCase by lazy {
         GenerateImageUseCase(
             coordinator = aiPipelineCoordinator,
             generator = imageGenerationEngine,
-            restrictionsManager = restrictionsManager
+            motorCentral = motorCentral
         )
     }
 
@@ -133,6 +147,8 @@ class NexaForgeApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        AppDiagnosticsCenter.init(this)
+        AppDiagnosticsCenter.installUncaughtExceptionHandler()
         loadNativeBridge()
     }
 
@@ -140,11 +156,25 @@ class NexaForgeApp : Application() {
         try {
             System.loadLibrary("nexaforge_native")
             val abi = nativeAbiInfo()
+            PromptWeightEditor.nativePromptParser = { prompt -> nativeParseWeightedPrompt(prompt) }
+            InpaintBlendUtils.nativeChamferDistanceProvider = { pixels, width, height ->
+                nativeComputeChamferDistance(pixels, width, height)
+            }
             isNativeLoaded = true
             nativeStatusMessage = "Biblioteca nativa carregada ($abi)"
         } catch (error: UnsatisfiedLinkError) {
+            PromptWeightEditor.nativePromptParser = null
+            InpaintBlendUtils.nativeChamferDistanceProvider = null
             isNativeLoaded = false
             nativeStatusMessage = "Biblioteca nativa ausente: ${error.message ?: "UnsatisfiedLinkError"}"
+            AppDiagnosticsCenter.reportError(
+                title = "Falha ao carregar biblioteca C++/JNI nativa",
+                whereHappened = "NexaForgeApp.loadNativeBridge (app/src/main/cpp/nexaforge_jni.cpp)",
+                moment = "Inicialização do aplicativo (Application.onCreate)",
+                whatCaused = "UnsatisfiedLinkError: ${error.message ?: "libnexaforge_native.so ausente para a ABI atual"}",
+                triggeringCall = "NexaForgeApp.onCreate() -> loadNativeBridge() -> System.loadLibrary(\"nexaforge_native\")",
+                throwable = error
+            )
         }
     }
 }

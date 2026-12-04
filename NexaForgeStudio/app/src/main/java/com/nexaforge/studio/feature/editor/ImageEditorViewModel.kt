@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
 import com.nexaforge.studio.core.storage.PrivateImageStorage
 import com.nexaforge.studio.data.repository.ProjectRepository
 import com.nexaforge.studio.domain.model.ProjectRecord
@@ -79,6 +80,14 @@ class ImageEditorViewModel(
                             statusDetail = "${loaded.width}×${loaded.height} px (salva no projeto)"
                         )
                     } else {
+                        AppDiagnosticsCenter.reportExecutionMismatch(
+                            title = "Foto salva do projeto não encontrada em disco",
+                            whereHappened = "ImageEditorViewModel.syncWithActiveProject -> loadBitmapFromPrivateFile",
+                            moment = "Abertura do projeto '${project.name}' no Editor",
+                            expectedOutcome = "Bitmap carregado a partir de '$savedPath'",
+                            actualOutcome = "Arquivo inexistente ou ilegível em '$savedPath'",
+                            triggeringCall = "ImageEditorViewModel.syncWithActiveProject(projectId=${project.id})"
+                        )
                         it.copy(
                             taskState = TaskVisualState.ERRO,
                             statusDetail = "Arquivo original salvo não encontrado no armazenamento privado"
@@ -136,11 +145,20 @@ class ImageEditorViewModel(
                     )
                 }
             } catch (error: Throwable) {
+                val msg = error.message ?: "Erro ao importar imagem."
+                AppDiagnosticsCenter.reportError(
+                    title = "Erro ao importar imagem no Editor",
+                    whereHappened = "ImageEditorViewModel.importPhoto -> ImageImportAndEditProcessor.importFromUri",
+                    moment = "Importação e decodificação EXIF da URI $uri",
+                    whatCaused = msg,
+                    triggeringCall = "ImageEditorViewModel.importPhoto(uri=$uri)",
+                    throwable = error
+                )
                 _uiState.update {
                     it.copy(
                         taskState = TaskVisualState.ERRO,
                         statusDetail = "Falha na importação",
-                        feedbackMessage = error.message ?: "Erro ao importar imagem."
+                        feedbackMessage = msg
                     )
                 }
             }
@@ -173,10 +191,19 @@ class ImageEditorViewModel(
                     )
                 }
             } catch (error: Throwable) {
+                val msg = error.message ?: "Erro ao girar imagem."
+                AppDiagnosticsCenter.reportError(
+                    title = "Erro ao rotacionar imagem 90°",
+                    whereHappened = "ImageEditorViewModel.rotate90 -> rotateClockwise90",
+                    moment = "Edição de bitmap (${current.width}x${current.height})",
+                    whatCaused = msg,
+                    triggeringCall = "ImageEditorViewModel.rotate90(projectId=$projectId)",
+                    throwable = error
+                )
                 _uiState.update {
                     it.copy(
                         taskState = TaskVisualState.ERRO,
-                        feedbackMessage = error.message ?: "Erro ao girar imagem."
+                        feedbackMessage = msg
                     )
                 }
             }
@@ -206,10 +233,19 @@ class ImageEditorViewModel(
                     )
                 }
             } catch (error: Throwable) {
+                val msg = error.message ?: "Erro ao recortar imagem."
+                AppDiagnosticsCenter.reportError(
+                    title = "Erro ao recortar imagem (${preset.label})",
+                    whereHappened = "ImageEditorViewModel.cropPreset -> cropWithPreset",
+                    moment = "Aplicação de recorte ${preset.label}",
+                    whatCaused = msg,
+                    triggeringCall = "ImageEditorViewModel.cropPreset(preset=${preset.name})",
+                    throwable = error
+                )
                 _uiState.update {
                     it.copy(
                         taskState = TaskVisualState.ERRO,
-                        feedbackMessage = error.message ?: "Erro ao recortar imagem."
+                        feedbackMessage = msg
                     )
                 }
             }
@@ -285,10 +321,19 @@ class ImageEditorViewModel(
                     )
                 }
             } catch (error: Throwable) {
+                val msg = error.message ?: "Erro ao salvar cópia."
+                AppDiagnosticsCenter.reportError(
+                    title = "Erro ao salvar cópia no projeto",
+                    whereHappened = "ImageEditorViewModel.saveWorkingCopy",
+                    moment = "Gravação PNG no armazenamento privado",
+                    whatCaused = msg,
+                    triggeringCall = "ImageEditorViewModel.saveWorkingCopy()",
+                    throwable = error
+                )
                 _uiState.update {
                     it.copy(
                         taskState = TaskVisualState.ERRO,
-                        feedbackMessage = error.message ?: "Erro ao salvar cópia."
+                        feedbackMessage = msg
                     )
                 }
             }
@@ -319,11 +364,20 @@ class ImageEditorViewModel(
                     }
                 },
                 onFailure = { error ->
+                    val msg = error.message ?: "Falha ao exportar para MediaStore."
+                    AppDiagnosticsCenter.reportError(
+                        title = "Falha ao exportar imagem para a galeria",
+                        whereHappened = "ImageEditorViewModel.exportToGallery -> PrivateImageStorage.exportToMediaStore",
+                        moment = "Gravação em MediaStore",
+                        whatCaused = msg,
+                        triggeringCall = "ImageEditorViewModel.exportToGallery(projectId=${project.id})",
+                        throwable = error
+                    )
                     _uiState.update {
                         it.copy(
                             taskState = TaskVisualState.ERRO,
                             statusDetail = "Erro na exportação",
-                            feedbackMessage = error.message ?: "Falha ao exportar para MediaStore."
+                            feedbackMessage = msg
                         )
                     }
                 }

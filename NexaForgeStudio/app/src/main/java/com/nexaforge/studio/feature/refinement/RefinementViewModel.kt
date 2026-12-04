@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
 import com.nexaforge.studio.domain.model.ProjectRecord
 import com.nexaforge.studio.domain.model.SelectionPackage
 import com.nexaforge.studio.domain.usecase.RefineSelectionUseCase
@@ -159,11 +160,20 @@ class RefinementViewModel(
                     },
                     onFailure = { error ->
                         if (error is CancellationException) throw error
+                        val msg = error.message ?: "Erro ao refinar máscaras."
+                        AppDiagnosticsCenter.reportError(
+                            title = "Falha no refinamento de máscaras (IA 2)",
+                            whereHappened = "RefinementViewModel.runRefinement -> RefineSelectionUseCase.execute",
+                            moment = "Refinamento local de bordas para projeto '${project.name}' v${basePackage.version}",
+                            whatCaused = msg,
+                            triggeringCall = "RefinementViewModel.runRefinement(projectId=${project.id})",
+                            throwable = error
+                        )
                         _uiState.update {
                             it.copy(
                                 taskState = TaskVisualState.ERRO,
                                 statusDetail = "Falha no refinamento IA 2",
-                                feedbackMessage = error.message ?: "Erro ao refinar máscaras."
+                                feedbackMessage = msg
                             )
                         }
                     }

@@ -16,6 +16,7 @@ import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.nexaforge.studio.MainActivity
+import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
 import com.nexaforge.studio.domain.model.BackendRuntimeState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -112,10 +113,19 @@ class ImageBackendService : Service() {
         startId: Int
     ) {
         if (modelId.isBlank() || modelDir.isBlank()) {
+            val errMsg = "Parâmetros de modelo inválidos para iniciar backend (modelId='$modelId', modelDir='$modelDir')."
             BackendRuntimeBus.update(
                 BackendRuntimeState.ERROR,
                 modelId.ifBlank { null },
-                "Parâmetros de modelo inválidos para iniciar backend."
+                errMsg
+            )
+            AppDiagnosticsCenter.reportError(
+                title = "Parâmetros inválidos no Serviço MNN",
+                whereHappened = "ImageBackendService.startNativeBackend",
+                moment = "Tentativa de iniciar processo nativo SD 1.5 CPU",
+                whatCaused = errMsg,
+                triggeringCall = "ImageBackendService.onStartCommand(ACTION_START) -> startNativeBackend()",
+                recentLogs = BackendRuntimeBus.status.value.recentLogs
             )
             stopSelf(startId)
             return
@@ -192,6 +202,15 @@ class ImageBackendService : Service() {
                 onFailure = { error ->
                     val msg = error.message ?: "Falha ao iniciar processo MNN"
                     BackendRuntimeBus.update(BackendRuntimeState.ERROR, modelId, msg)
+                    AppDiagnosticsCenter.reportError(
+                        title = "Falha ao iniciar processo nativo MNN ($modelId)",
+                        whereHappened = "ImageBackendService.startNativeBackend / waitForHealth",
+                        moment = "Inicialização do servidor loopback local 127.0.0.1:$port",
+                        whatCaused = msg,
+                        triggeringCall = "ImageBackendService.startNativeBackend(modelId=$modelId, port=$port)",
+                        throwable = error,
+                        recentLogs = BackendRuntimeBus.status.value.recentLogs
+                    )
                     stopNativeBackend(msg, keepErrorState = true)
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf(startId)
@@ -211,10 +230,19 @@ class ImageBackendService : Service() {
                 }
                 val code = process.waitFor()
                 if (backendProcess === process) {
+                    val exitMsg = "Processo nativo encerrou inesperadamente (código $code)."
                     BackendRuntimeBus.update(
                         BackendRuntimeState.ERROR,
                         modelId,
-                        "Processo nativo encerrou inesperadamente (código $code)."
+                        exitMsg
+                    )
+                    AppDiagnosticsCenter.reportError(
+                        title = "Processo MNN encerrou inesperadamente",
+                        whereHappened = "ImageBackendService.startLogMonitor ($EXECUTABLE_NAME)",
+                        moment = "Execução em segundo plano do modelo '$modelId'",
+                        whatCaused = exitMsg,
+                        triggeringCall = "Processo nativo $EXECUTABLE_NAME saiu com exitCode=$code",
+                        recentLogs = BackendRuntimeBus.status.value.recentLogs
                     )
                 }
             }

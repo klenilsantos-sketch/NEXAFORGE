@@ -18,7 +18,8 @@ interface SegmentationEngine {
         imagePath: String,
         projectId: String = "",
         version: Int = 1,
-        previous: SelectionPackage? = null
+        previous: SelectionPackage? = null,
+        promptHint: String = ""
     ): SelectionPackage
 
     suspend fun unload()

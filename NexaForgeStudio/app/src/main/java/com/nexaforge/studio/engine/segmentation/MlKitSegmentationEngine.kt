@@ -70,7 +70,8 @@ class MlKitSegmentationEngine(
         imagePath: String,
         projectId: String,
         version: Int,
-        previous: SelectionPackage?
+        previous: SelectionPackage?,
+        promptHint: String
     ): SelectionPackage = withContext(Dispatchers.Default) {
         coroutineContext.ensureActive()
 
@@ -203,6 +204,12 @@ class MlKitSegmentationEngine(
                 )
             }
 
+            val promptAnalysis = correlatePromptWithDetectedRegions(
+                promptHint = promptHint,
+                masks = masks,
+                unrecognized = unrecognized
+            )
+
             val selectionPackage = SelectionPackage(
                 projectId = effectiveProjectId,
                 originalImagePath = imagePath,
@@ -216,7 +223,9 @@ class MlKitSegmentationEngine(
                 manualEdits = previous?.manualEdits ?: emptyList(),
                 version = version,
                 approved = false,
-                engineSummary = "ML Kit Selfie + Pose + Face (offline bundled)"
+                engineSummary = "ML Kit Selfie + Pose + Face (offline bundled)",
+                requestedPromptSummary = promptAnalysis.summary,
+                matchedRegionIds = promptAnalysis.matchedRegionIds
             )
 
             val errors = selectionPackage.validateContract()
@@ -428,6 +437,111 @@ class MlKitSegmentationEngine(
         PoseLandmark.LEFT_ANKLE -> "Tornozelo Esq."
         PoseLandmark.RIGHT_ANKLE -> "Tornozelo Dir."
         else -> "Marco #$type"
+    }
+
+    private data class PromptCorrelationResult(
+        val summary: String,
+        val matchedRegionIds: List<String>
+    )
+
+    private fun correlatePromptWithDetectedRegions(
+        promptHint: String,
+        masks: List<RegionMask>,
+        unrecognized: MutableList<UnrecognizedRegion>
+    ): PromptCorrelationResult {
+        val clean = promptHint.trim()
+        if (clean.isEmpty()) {
+            return PromptCorrelationResult(
+                summary = "",
+                matchedRegionIds = emptyList()
+            )
+        }
+        val lower = clean.lowercase()
+        val matchedIds = linkedSetOf<String>()
+        val missingLabels = mutableListOf<String>()
+
+        fun hasMask(category: RegionCategory): RegionMask? =
+            masks.firstOrNull { it.category == category && it.coverageFraction >= 0.005f }
+
+        val wantsFace = listOf("rosto", "face", "olho", "boca", "sorriso", "retrato", "portrait")
+            .any { lower.contains(it) }
+        val wantsPerson = listOf("pessoa", "corpo", "person", "body", "braço", "mão", "silhueta", "sujeito")
+            .any { lower.contains(it) }
+        val wantsBackground = listOf("fundo", "cenário", "cenario", "paisagem", "céu", "ceu", "praia", "background", "scene", "sky", "city")
+            .any { lower.contains(it) }
+        val wantsHair = listOf("cabelo", "hair", "penteado", "franja")
+            .any { lower.contains(it) }
+        val wantsClothing = listOf("roupa", "jaqueta", "camisa", "vestido", "casaco", "calça", "calca", "clothes", "jacket", "shirt", "dress")
+            .any { lower.contains(it) }
+
+        if (wantsFace) {
+            val face = hasMask(RegionCategory.FACE)
+            if (face != null) {
+                matchedIds += face.regionId
+            } else {
+                missingLabels += "Rosto"
+            }
+        }
+        if (wantsPerson) {
+            val person = hasMask(RegionCategory.PERSON)
+            if (person != null) {
+                matchedIds += person.regionId
+            } else {
+                missingLabels += "Pessoa"
+            }
+        }
+        if (wantsBackground) {
+            val bg = hasMask(RegionCategory.SCENE_BACKGROUND)
+            if (bg != null) {
+                matchedIds += bg.regionId
+            } else {
+                missingLabels += "Fundo/Cena"
+            }
+        }
+        if (wantsHair) {
+            val hair = hasMask(RegionCategory.HAIR)
+            if (hair != null) {
+                matchedIds += hair.regionId
+            } else {
+                missingLabels += "Cabelo (sem modelo dedicado)"
+                if (unrecognized.none { it.regionId == "prompt_hair_requested" }) {
+                    unrecognized += UnrecognizedRegion(
+                        regionId = "prompt_hair_requested",
+                        label = "Cabelo solicitado no prompt",
+                        reason = "O prompt menciona cabelo; use o pincel manual ou instale hair_segmenter.tflite para máscara dedicada.",
+                        isMissingModel = !inspectCapabilities().optionalHairModelInstalled
+                    )
+                }
+            }
+        }
+        if (wantsClothing) {
+            val clothing = hasMask(RegionCategory.CLOTHING)
+            if (clothing != null) {
+                matchedIds += clothing.regionId
+            } else {
+                missingLabels += "Roupa (use Pessoa/Pincel)"
+                hasMask(RegionCategory.PERSON)?.let { matchedIds += it.regionId }
+            }
+        }
+
+        if (matchedIds.isEmpty() && masks.isNotEmpty()) {
+            matchedIds += masks.first().regionId
+        }
+
+        val matchedLabels = matchedIds.mapNotNull { id -> masks.firstOrNull { it.regionId == id }?.label }
+        val summary = buildString {
+            append("Prompt: \"").append(clean.take(80)).append("\"")
+            if (matchedLabels.isNotEmpty()) {
+                append(" • Regiões vinculadas: ").append(matchedLabels.joinToString(", "))
+            }
+            if (missingLabels.isNotEmpty()) {
+                append(" • Sem máscara isolada: ").append(missingLabels.joinToString(", "))
+            }
+        }
+        return PromptCorrelationResult(
+            summary = summary,
+            matchedRegionIds = matchedIds.toList()
+        )
     }
 
     private suspend fun <T> Task<T>.awaitCancellable(): T = suspendCancellableCoroutine { cont ->

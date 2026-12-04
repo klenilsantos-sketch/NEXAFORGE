@@ -76,7 +76,9 @@ data class SelectionPackage(
     val manualEdits: List<MaskEdit>,
     val version: Int,
     val approved: Boolean,
-    val engineSummary: String
+    val engineSummary: String,
+    val requestedPromptSummary: String = "",
+    val matchedRegionIds: List<String> = emptyList()
 ) {
     fun validateContract(): List<String> {
         val errors = mutableListOf<String>()
@@ -105,6 +107,10 @@ data class SelectionPackage(
         root.put("version", version)
         root.put("approved", approved)
         root.put("engineSummary", engineSummary)
+        root.put("requestedPromptSummary", requestedPromptSummary)
+        val matchedArr = JSONArray()
+        matchedRegionIds.forEach { matchedArr.put(it) }
+        root.put("matchedRegionIds", matchedArr)
 
         val masksArr = JSONArray()
         masks.forEach { m ->
@@ -257,6 +263,13 @@ data class SelectionPackage(
                 }
             }
 
+            val matchedArr = root.optJSONArray("matchedRegionIds") ?: JSONArray()
+            val matchedList = buildList {
+                for (i in 0 until matchedArr.length()) {
+                    add(matchedArr.getString(i))
+                }
+            }
+
             return SelectionPackage(
                 projectId = root.getString("projectId"),
                 originalImagePath = root.getString("originalImagePath"),
@@ -270,7 +283,9 @@ data class SelectionPackage(
                 manualEdits = editsList,
                 version = root.getInt("version"),
                 approved = root.getBoolean("approved"),
-                engineSummary = root.optString("engineSummary", "")
+                engineSummary = root.optString("engineSummary", ""),
+                requestedPromptSummary = root.optString("requestedPromptSummary", ""),
+                matchedRegionIds = matchedList
             )
         }
     }

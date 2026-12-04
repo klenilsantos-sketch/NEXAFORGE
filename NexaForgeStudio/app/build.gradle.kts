@@ -66,7 +66,16 @@ android {
         buildConfig = true
     }
 
+    androidResources {
+        noCompress += listOf("mnn", "weight", "mtok", "json", "bin", "tflite", "onnx")
+    }
+
     packaging {
+        jniLibs {
+            // Executável nativo libstable_diffusion_core.so é invocado via ProcessBuilder;
+            // precisa ser extraído em nativeLibraryDir na instalação do APK.
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
@@ -118,4 +127,76 @@ dependencies {
 
     debugImplementation(libs.androidx.compose.ui.tooling)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
+}
+
+val syncCustomizationSourcesAsset by tasks.registering {
+    val repoRoot = rootProject.projectDir
+    val assetsOutDir = file("src/main/assets/customization_sources")
+    val pathsToSync = listOf(
+        "app/src/main/java/com/nexaforge/studio/engine/core/MotorCentralGeracaoEdicao.kt",
+        "app/src/main/java/com/nexaforge/studio/engine/generation/MnnModelStore.kt",
+        "app/src/main/java/com/nexaforge/studio/engine/orchestration/EngineResourceManager.kt",
+        "app/src/main/java/com/nexaforge/studio/engine/generation/GenerationRequestMapper.kt",
+        "app/src/main/java/com/nexaforge/studio/engine/generation/MnnGenerationAdapter.kt",
+        "app/src/main/java/com/nexaforge/studio/engine/generation/InpaintBlendUtils.kt",
+        "app/src/main/java/com/nexaforge/studio/engine/segmentation/MlKitSegmentationEngine.kt",
+        "app/src/main/java/com/nexaforge/studio/engine/segmentation/SegmentationRepository.kt",
+        "app/src/main/java/com/nexaforge/studio/engine/segmentation/MaskOperations.kt",
+        "app/src/main/java/com/nexaforge/studio/engine/orchestration/Ia2PostGenerationEvaluator.kt",
+        "app/src/main/java/com/nexaforge/studio/prompt/PromptWeightEditor.kt",
+        "app/src/main/java/com/nexaforge/studio/domain/model/GenerationModels.kt",
+        "app/src/main/java/com/nexaforge/studio/engine/orchestration/AiPipelineCoordinator.kt",
+        "app/src/main/java/com/nexaforge/studio/domain/usecase/GenerateImageUseCase.kt",
+        "app/src/main/java/com/nexaforge/studio/service/ImageBackendService.kt",
+        "app/src/main/java/com/nexaforge/studio/feature/home/HomeScreen.kt",
+        "app/src/main/java/com/nexaforge/studio/feature/editor/ImageEditorScreen.kt",
+        "app/src/main/java/com/nexaforge/studio/feature/generation/GenerationScreen.kt",
+        "app/src/main/java/com/nexaforge/studio/feature/selection/SelectionScreen.kt",
+        "app/src/main/java/com/nexaforge/studio/feature/refinement/RefinementScreen.kt",
+        "app/src/main/java/com/nexaforge/studio/feature/settings/SettingsScreen.kt",
+        "app/src/main/java/com/nexaforge/studio/feature/vehicles/VehicleSettingsScreen.kt",
+        "app/src/main/java/com/nexaforge/studio/ui/components/NexaScreenScaffold.kt",
+        "app/src/main/java/com/nexaforge/studio/ui/components/NexaBottomBar.kt",
+        "app/src/main/java/com/nexaforge/studio/ui/components/DiagnosticReportDialog.kt",
+        "app/src/main/java/com/nexaforge/studio/engine/image_processing/ImageImportAndEditProcessor.kt",
+        "app/src/main/java/com/nexaforge/studio/feature/history/HistoryScreen.kt",
+        "app/src/main/java/com/nexaforge/studio/data/repository/ProjectRepository.kt",
+        "app/src/main/java/com/nexaforge/studio/core/storage/PrivateImageStorage.kt",
+        "app/src/main/java/com/nexaforge/studio/feature/editor/ImageEditorViewModel.kt",
+        "app/src/main/java/com/nexaforge/studio/domain/usecase/RunSelectionUseCase.kt",
+        "app/src/main/java/com/nexaforge/studio/domain/usecase/RefineSelectionUseCase.kt",
+        "app/src/main/java/com/nexaforge/studio/customization/PatchRepository.kt",
+        "app/src/main/java/com/nexaforge/studio/customization/SourceCatalog.kt",
+        "app/src/main/java/com/nexaforge/studio/customization/CodeChangeValidator.kt",
+        "app/src/main/cpp/nexaforge_jni.cpp",
+        "app/src/main/cpp/image_backend/PromptProcessor.hpp",
+        "app/src/main/cpp/CMakeLists.txt",
+        "app/src/main/java/com/nexaforge/studio/NexaForgeApp.kt",
+        "app/src/main/java/com/nexaforge/studio/core/diagnostics/AppDiagnosticsCenter.kt",
+        "app/src/main/java/com/nexaforge/studio/data/db/Entities.kt",
+        "app/src/main/java/com/nexaforge/studio/data/db/NexaDatabase.kt",
+        "app/src/main/java/com/nexaforge/studio/data/db/ProjectDao.kt",
+        "app/src/main/java/com/nexaforge/studio/data/preferences/AppPreferencesStore.kt",
+        "gradle/libs.versions.toml",
+        "app/src/main/res/xml/network_security_config.xml",
+        "app/src/main/java/com/nexaforge/studio/engine/generation/MnnModelDownloader.kt",
+        "app/src/main/assets/model_manifests/sd15_manifest.json",
+        "app/src/main/assets/model_manifests/segmentation_manifest.json",
+        "app/src/main/java/com/nexaforge/studio/engine/segmentation/LocalEdgeMattingRefiner.kt",
+        "app/src/main/java/com/nexaforge/studio/feature/generation/GenerationViewModel.kt"
+    )
+    doLast {
+        pathsToSync.forEach { rel ->
+            val src = File(repoRoot, rel)
+            if (src.isFile) {
+                val dst = File(assetsOutDir, rel)
+                dst.parentFile?.mkdirs()
+                src.copyTo(dst, overwrite = true)
+            }
+        }
+    }
+}
+
+tasks.named("preBuild").configure {
+    dependsOn(syncCustomizationSourcesAsset)
 }

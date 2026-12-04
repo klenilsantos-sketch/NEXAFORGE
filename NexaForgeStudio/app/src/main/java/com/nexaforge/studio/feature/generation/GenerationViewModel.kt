@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
 import com.nexaforge.studio.data.repository.ProjectRepository
 import com.nexaforge.studio.domain.model.BackendParameterLimits
 import com.nexaforge.studio.domain.model.BackendRuntimeState
@@ -21,16 +22,17 @@ import com.nexaforge.studio.domain.model.QualityProfileId
 import com.nexaforge.studio.domain.model.QualityProfilePreset
 import com.nexaforge.studio.domain.model.SelectionPackage
 import com.nexaforge.studio.domain.usecase.GenerateImageUseCase
+import com.nexaforge.studio.engine.core.MotorCentralGeracaoEdicao
+import com.nexaforge.studio.engine.core.RestrictionProfileId
 import com.nexaforge.studio.engine.generation.DownloadableModelSpec
 import com.nexaforge.studio.engine.generation.GenerationRequestMapper
 import com.nexaforge.studio.engine.generation.ImageGenerationEngine
 import com.nexaforge.studio.engine.generation.MnnModelDownloader
 import com.nexaforge.studio.engine.generation.ModelDownloadProgress
 import com.nexaforge.studio.engine.orchestration.AiPipelineCoordinator
+import com.nexaforge.studio.engine.orchestration.Ia2Decision
 import com.nexaforge.studio.engine.orchestration.Ia2PostGenerationEvaluator
 import com.nexaforge.studio.prompt.PromptWeightEditor
-import com.nexaforge.studio.restrictions.RestrictionProfileId
-import com.nexaforge.studio.restrictions.RestrictionsManager
 import com.nexaforge.studio.service.BackendRuntimeBus
 import com.nexaforge.studio.ui.components.TaskVisualState
 import kotlinx.coroutines.CancellationException
@@ -96,6 +98,8 @@ data class GenerationUiState(
     val firstPassRequest: GenerationRequest? = null,
     val firstPassMaskAlpha: IntArray? = null,
     val secondPassBitmap: Bitmap? = null,
+    val secondPassDecision: Ia2Decision? = null,
+    val secondPassExecutedLocalPass: Boolean = false,
     val secondPassModelId: String? = null,
     val secondPassDurationMillis: Long? = null,
     val secondPassObservations: List<String> = emptyList(),
@@ -115,7 +119,7 @@ class GenerationViewModel(
     private val coordinator: AiPipelineCoordinator,
     private val requestMapper: GenerationRequestMapper,
     private val projectRepository: ProjectRepository,
-    private val restrictionsManager: RestrictionsManager? = null,
+    private val motorCentral: MotorCentralGeracaoEdicao? = null,
     private val mnnModelDownloader: MnnModelDownloader? = null,
     private val ia2Evaluator: Ia2PostGenerationEvaluator? = null
 ) : ViewModel() {
@@ -181,7 +185,9 @@ class GenerationViewModel(
                     activeSelection = parsedSelection,
                     selectedRegionIds = defaultTargets,
                     baseImageBitmap = baseBmp,
-                    preservedComparison = null
+                    preservedComparison = null,
+                    activeRestrictionProfileName = motorCentral?.getSnapshot()?.activeProfileId?.displayName
+                        ?: it.activeRestrictionProfileName
                 )
             }
         }
@@ -213,7 +219,7 @@ class GenerationViewModel(
                     steps = clampedSteps,
                     cfg = clampedCfg,
                     scheduler = validScheduler,
-                    activeRestrictionProfileName = restrictionsManager?.getSnapshot()?.activeProfileId?.displayName
+                    activeRestrictionProfileName = motorCentral?.getSnapshot()?.activeProfileId?.displayName
                         ?: current.activeRestrictionProfileName,
                     statusDetail = if (caps.canGenerateNow) {
                         val img2imgLabel = if (caps.supportsImg2Img) " + img2img/inpaint" else " (txt2img; vae_encoder.mnn ausente)"
@@ -262,6 +268,15 @@ class GenerationViewModel(
                 }
             }
             refreshCapabilities()
+            if (!dlResult.success) {
+                AppDiagnosticsCenter.reportError(
+                    title = "Falha no download do modelo '${spec.displayName}'",
+                    whereHappened = "GenerationViewModel.downloadModel -> MnnModelDownloader.downloadModel",
+                    moment = "Download de pesos gratuitos SD 1.5 (${spec.id})",
+                    whatCaused = dlResult.message,
+                    triggeringCall = "GenerationViewModel.downloadModel(spec=${spec.id})"
+                )
+            }
             _uiState.update {
                 it.copy(
                     activeDownload = null,
@@ -434,6 +449,16 @@ class GenerationViewModel(
                 ) {
                     generationEngine.loadModel(modelId)
                 }
+                if (!loadRes.success) {
+                    AppDiagnosticsCenter.reportError(
+                        title = "Falha ao carregar modelo MNN '$modelId'",
+                        whereHappened = "GenerationViewModel.loadSelectedBackend -> ImageGenerationEngine.loadModel",
+                        moment = "Inicialização manual do backend MNN",
+                        whatCaused = loadRes.message,
+                        triggeringCall = "GenerationViewModel.loadSelectedBackend(modelId=$modelId)",
+                        recentLogs = BackendRuntimeBus.status.value.recentLogs
+                    )
+                }
                 _uiState.update {
                     it.copy(
                         taskState = if (loadRes.success) TaskVisualState.CONCLUIDO else TaskVisualState.ERRO,
@@ -444,11 +469,21 @@ class GenerationViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                val msg = e.message ?: "Falha ao carregar modelo."
+                AppDiagnosticsCenter.reportError(
+                    title = "Exceção ao carregar backend MNN",
+                    whereHappened = "GenerationViewModel.loadSelectedBackend",
+                    moment = "Carregamento do modelo '$modelId'",
+                    whatCaused = msg,
+                    triggeringCall = "GenerationViewModel.loadSelectedBackend(modelId=$modelId)",
+                    throwable = e,
+                    recentLogs = BackendRuntimeBus.status.value.recentLogs
+                )
                 _uiState.update {
                     it.copy(
                         taskState = TaskVisualState.ERRO,
                         statusDetail = "Erro ao carregar backend MNN",
-                        feedbackMessage = e.message ?: "Falha ao carregar modelo."
+                        feedbackMessage = msg
                     )
                 }
             }
@@ -481,6 +516,8 @@ class GenerationViewModel(
                     taskState = TaskVisualState.PROCESSANDO,
                     progressFraction = 0f,
                     preservedComparison = null,
+                    activeRestrictionProfileName = motorCentral?.getSnapshot()?.activeProfileId?.displayName
+                        ?: it.activeRestrictionProfileName,
                     statusDetail = "Validando limites do backend e preparação ${snapshot.selectedMode.wireValue}...",
                     feedbackMessage = null
                 )
@@ -488,7 +525,8 @@ class GenerationViewModel(
 
             val mappedResult = withContext(Dispatchers.Default) {
                 runCatching {
-                    val weightedSummaryList = PromptWeightEditor.extractWeightedSegments(snapshot.promptPositive)
+                    val weightedSummaryList = PromptWeightEditor
+                        .extractWeightedSegmentsNativeAware(snapshot.promptPositive)
                         .map { "${it.text}:${PromptWeightEditor.formatWeight(it.weight)}" }
                     val maxEdge = snapshot.parameterLimits?.maxWidth ?: 512
                     requestMapper.map(
@@ -514,11 +552,20 @@ class GenerationViewModel(
             }
 
             val mapped = mappedResult.getOrElse { error ->
+                val msg = error.message ?: "Parâmetros ou seleção inválidos."
+                AppDiagnosticsCenter.reportError(
+                    title = "Preparação da geração bloqueada",
+                    whereHappened = "GenerationViewModel.generate -> GenerationRequestMapper.map",
+                    moment = "Mapeamento pré-geração (${snapshot.selectedMode.wireValue})",
+                    whatCaused = msg,
+                    triggeringCall = "GenerationViewModel.generate(mode=${snapshot.selectedMode.wireValue}, modelId=${snapshot.selectedModelId})",
+                    throwable = error
+                )
                 _uiState.update {
                     it.copy(
                         taskState = TaskVisualState.ERRO,
                         statusDetail = "Validação pré-geração bloqueou",
-                        feedbackMessage = error.message ?: "Parâmetros ou seleção inválidos."
+                        feedbackMessage = msg
                     )
                 }
                 return@launch
@@ -548,8 +595,27 @@ class GenerationViewModel(
 
                 if (result.success && !result.outputImagePath.isNullOrBlank()) {
                     val generatedBmp = loadBitmap(result.outputImagePath)
+                    if (generatedBmp == null) {
+                        AppDiagnosticsCenter.reportExecutionMismatch(
+                            title = "Arquivo gerado não pôde ser decodificado como imagem",
+                            whereHappened = "GenerationViewModel.generate -> BitmapFactory.decodeFile",
+                            moment = "Leitura da saída gerada em '${result.outputImagePath}'",
+                            expectedOutcome = "Bitmap válido decodificado para exibição na tela Geração",
+                            actualOutcome = "BitmapFactory.decodeFile retornou nulo para '${result.outputImagePath}'",
+                            triggeringCall = "GenerationViewModel.generate() -> loadBitmap(${result.outputImagePath})"
+                        )
+                        _uiState.update {
+                            it.copy(
+                                progressFraction = 0f,
+                                taskState = TaskVisualState.ERRO,
+                                statusDetail = "Saída gerada inválida ou corrompida",
+                                feedbackMessage = "Arquivo salvo em ${result.outputImagePath}, porém não foi possível decodificá-lo."
+                            )
+                        }
+                        return@launch
+                    }
                     val baseBmp = mapped.basePreviewBitmap ?: _uiState.value.baseImageBitmap
-                    val comparison = if (baseBmp != null && generatedBmp != null) {
+                    val comparison = if (baseBmp != null) {
                         withContext(Dispatchers.Default) {
                             GenerationRequestMapper.compareBitmapsByMask(
                                 original = baseBmp,
@@ -579,6 +645,8 @@ class GenerationViewModel(
                             firstPassRequest = mapped.request,
                             firstPassMaskAlpha = mapped.combinedMaskAlpha,
                             secondPassBitmap = null,
+                            secondPassDecision = null,
+                            secondPassExecutedLocalPass = false,
                             secondPassModelId = null,
                             secondPassDurationMillis = null,
                             secondPassObservations = emptyList(),
@@ -598,12 +666,21 @@ class GenerationViewModel(
                         )
                     }
                 } else {
+                    val errMsg = result.errorMessage ?: "Erro desconhecido na geração."
+                    AppDiagnosticsCenter.reportError(
+                        title = "Falha na geração (${mapped.request.mode.wireValue})",
+                        whereHappened = "GenerationViewModel.generate -> GenerateImageUseCase.execute",
+                        moment = "Execução da 1ª passagem de geração (${mapped.request.modelId})",
+                        whatCaused = errMsg,
+                        triggeringCall = "GenerationViewModel.generate(mode=${mapped.request.mode.wireValue}, modelId=${mapped.request.modelId})",
+                        recentLogs = BackendRuntimeBus.status.value.recentLogs
+                    )
                     _uiState.update {
                         it.copy(
                             progressFraction = 0f,
                             taskState = TaskVisualState.ERRO,
                             statusDetail = "Falha na geração",
-                            feedbackMessage = result.errorMessage ?: "Erro desconhecido na geração."
+                            feedbackMessage = errMsg
                         )
                     }
                 }
@@ -618,28 +695,53 @@ class GenerationViewModel(
                     )
                 }
             } catch (e: IllegalArgumentException) {
+                val msg = e.message ?: "Seleção não aprovada ou parâmetros incompatíveis."
+                AppDiagnosticsCenter.reportRuleBlock(
+                    title = "Regra do pipeline bloqueou geração",
+                    whereHappened = "GenerationViewModel.generate -> GenerateImageUseCase.execute",
+                    moment = "Validação pré-execução",
+                    blockingReason = msg,
+                    triggeringCall = "GenerationViewModel.generate()",
+                    throwable = e
+                )
                 _uiState.update {
                     it.copy(
                         progressFraction = 0f,
                         taskState = TaskVisualState.ERRO,
                         statusDetail = "Regra do pipeline bloqueou execução",
-                        feedbackMessage = e.message ?: "Seleção não aprovada ou parâmetros incompatíveis."
+                        feedbackMessage = msg
                     )
                 }
             }
         }
     }
 
-    fun runSecondAiPass() {
+    fun runSecondAiPass(forceSecondPass: Boolean = false) {
         val evaluator = ia2Evaluator ?: run {
-            _uiState.update { it.copy(feedbackMessage = "Avaliador sequencial da 2ª IA não inicializado.") }
+            val msg = "Avaliador sequencial da 2ª IA não inicializado."
+            AppDiagnosticsCenter.reportError(
+                title = "2ª IA não conectada",
+                whereHappened = "GenerationViewModel.runSecondAiPass",
+                moment = "Tentativa de iniciar avaliação/refino pós-geração",
+                whatCaused = msg,
+                triggeringCall = "GenerationViewModel.runSecondAiPass(forceSecondPass=$forceSecondPass)"
+            )
+            _uiState.update { it.copy(feedbackMessage = msg) }
             return
         }
         val snapshot = _uiState.value
         val firstPath = snapshot.firstPassOutputPath
         val baseReq = snapshot.firstPassRequest
         if (firstPath.isNullOrBlank() || baseReq == null) {
-            _uiState.update { it.copy(feedbackMessage = "Execute a 1ª IA antes de passar para a 2ª IA.") }
+            val msg = "Execute a 1ª IA antes de avaliar na 2ª IA."
+            AppDiagnosticsCenter.reportRuleBlock(
+                title = "Pré-requisito ausente para a 2ª IA",
+                whereHappened = "GenerationViewModel.runSecondAiPass",
+                moment = "Verificação da saída da 1ª IA",
+                blockingReason = msg,
+                triggeringCall = "GenerationViewModel.runSecondAiPass(forceSecondPass=$forceSecondPass)"
+            )
+            _uiState.update { it.copy(feedbackMessage = msg) }
             return
         }
         val installed = snapshot.capabilities?.installedModelIds.orEmpty()
@@ -651,16 +753,23 @@ class GenerationViewModel(
                 it.copy(
                     taskState = TaskVisualState.PROCESSANDO,
                     progressFraction = 0.05f,
-                    statusDetail = "Descarregando 1ª IA e carregando 2ª IA ($secondModelId)...",
+                    statusDetail = if (forceSecondPass) {
+                        "Descarregando 1ª IA e executando 2ª IA ($secondModelId)..."
+                    } else {
+                        "2ª IA avaliando imagem original, 1ª saída, prompts e máscaras..."
+                    },
                     feedbackMessage = null
                 )
             }
             try {
-                val report = evaluator.runSecondPassSequentially(
+                val report = evaluator.evaluateAndRefineIfNeeded(
+                    originalImagePath = baseReq.inputImagePath ?: snapshot.activeProject?.originalImagePath,
                     firstPassImagePath = firstPath,
                     baseRequest = baseReq,
                     secondPassModelId = secondModelId,
-                    maskAlpha = snapshot.firstPassMaskAlpha
+                    maskAlpha = snapshot.firstPassMaskAlpha,
+                    editContextNote = "${baseReq.mode.wireValue} • perfil ${snapshot.activeRestrictionProfileName}",
+                    forceSecondPass = forceSecondPass
                 ) { prog ->
                     _uiState.update {
                         it.copy(
@@ -669,35 +778,75 @@ class GenerationViewModel(
                         )
                     }
                 }
-                val secondBmp = loadBitmap(report.refinedImagePath)
-                recordHistory(baseReq.copy(modelId = secondModelId, seed = baseReq.seed + 1L), report.refinedImagePath, baseReq.seed + 1L)
+                val secondBmp = if (report.executedLocalModelPass) {
+                    loadBitmap(report.refinedImagePath)
+                } else {
+                    snapshot.firstPassBitmap ?: loadBitmap(report.refinedImagePath)
+                }
+                if (report.executedLocalModelPass && secondBmp == null) {
+                    AppDiagnosticsCenter.reportExecutionMismatch(
+                        title = "2ª IA concluiu sem gerar bitmap legível",
+                        whereHappened = "GenerationViewModel.runSecondAiPass -> loadBitmap",
+                        moment = "Carregamento do arquivo refinado '${report.refinedImagePath}'",
+                        expectedOutcome = "Bitmap válido após 2ª passagem em '$secondModelId'",
+                        actualOutcome = "Bitmap nulo ao ler '${report.refinedImagePath}'",
+                        triggeringCall = "GenerationViewModel.runSecondAiPass(forceSecondPass=$forceSecondPass)"
+                    )
+                }
+                if (report.executedLocalModelPass) {
+                    recordHistory(
+                        baseReq.copy(modelId = secondModelId, seed = baseReq.seed + 1L),
+                        report.refinedImagePath,
+                        baseReq.seed + 1L
+                    )
+                }
                 refreshPhysicalRamSnapshot()
                 _uiState.update {
                     it.copy(
                         resultBitmap = secondBmp ?: it.resultBitmap,
                         secondPassBitmap = secondBmp,
+                        secondPassDecision = report.decision,
+                        secondPassExecutedLocalPass = report.executedLocalModelPass,
                         secondPassModelId = report.usedModelId,
                         secondPassDurationMillis = report.durationMillis,
                         secondPassObservations = report.observations,
                         preservedComparison = report.comparison ?: it.preservedComparison,
                         lastOutputPath = report.refinedImagePath,
-                        lastDurationMillis = report.durationMillis,
-                        compareMode = if (secondBmp != null) GenerationCompareMode.FIRST_VS_SECOND else it.compareMode,
+                        lastDurationMillis = if (report.executedLocalModelPass) report.durationMillis else it.lastDurationMillis,
+                        compareMode = if (report.executedLocalModelPass && secondBmp != null) {
+                            GenerationCompareMode.FIRST_VS_SECOND
+                        } else {
+                            it.compareMode
+                        },
                         progressFraction = 1f,
                         taskState = TaskVisualState.CONCLUIDO,
-                        statusDetail = "2ª IA concluída com mesmos prompts (${report.durationMillis} ms)",
+                        statusDetail = if (report.executedLocalModelPass) {
+                            "2ª IA refinou localmente (${report.durationMillis} ms)"
+                        } else {
+                            "2ª IA aprovou resultado da 1ª passagem sem alterações"
+                        },
                         feedbackMessage = report.observations.joinToString(" ")
                     )
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                val msg = e.message ?: "Erro desconhecido na 2ª IA."
+                AppDiagnosticsCenter.reportError(
+                    title = "Falha na 2ª IA pós-geração",
+                    whereHappened = "GenerationViewModel.runSecondAiPass -> Ia2PostGenerationEvaluator.evaluateAndRefineIfNeeded",
+                    moment = "Avaliação/refinamento pós-geração no modelo '$secondModelId'",
+                    whatCaused = msg,
+                    triggeringCall = "GenerationViewModel.runSecondAiPass(forceSecondPass=$forceSecondPass, model=$secondModelId)",
+                    throwable = e,
+                    recentLogs = BackendRuntimeBus.status.value.recentLogs
+                )
                 _uiState.update {
                     it.copy(
                         progressFraction = 0f,
                         taskState = TaskVisualState.ERRO,
-                        statusDetail = "Falha na execução real da 2ª IA",
-                        feedbackMessage = e.message ?: "Erro desconhecido na 2ª IA."
+                        statusDetail = "Falha na avaliação/execução da 2ª IA",
+                        feedbackMessage = msg
                     )
                 }
             }
@@ -796,7 +945,7 @@ class GenerationViewModel(
         private val coordinator: AiPipelineCoordinator,
         private val requestMapper: GenerationRequestMapper,
         private val projectRepository: ProjectRepository,
-        private val restrictionsManager: RestrictionsManager? = null,
+        private val motorCentral: MotorCentralGeracaoEdicao? = null,
         private val mnnModelDownloader: MnnModelDownloader? = null,
         private val ia2Evaluator: Ia2PostGenerationEvaluator? = null
     ) : ViewModelProvider.Factory {
@@ -810,7 +959,7 @@ class GenerationViewModel(
                     coordinator = coordinator,
                     requestMapper = requestMapper,
                     projectRepository = projectRepository,
-                    restrictionsManager = restrictionsManager,
+                    motorCentral = motorCentral,
                     mnnModelDownloader = mnnModelDownloader,
                     ia2Evaluator = ia2Evaluator
                 ) as T

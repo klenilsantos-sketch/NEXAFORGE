@@ -272,6 +272,19 @@ fun SelectionScreen(
             }
 
             if (pkg != null) {
+                if (pkg.requestedPromptSummary.isNotBlank()) {
+                    OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text("Vínculo IA 1 ↔ Prompt ativo", style = MaterialTheme.typography.titleSmall)
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = pkg.requestedPromptSummary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
                 Text("Máscaras (v${pkg.version})", style = MaterialTheme.typography.titleMedium)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -280,10 +293,11 @@ fun SelectionScreen(
                     pkg.masks.forEach { mask ->
                         val pct = (mask.confidence * 100f).roundToInt()
                         val lockTag = if (mask.locked) " [Bloq.]" else ""
+                        val promptTag = if (mask.regionId in pkg.matchedRegionIds) " ★" else ""
                         FilterChip(
                             selected = uiState.selectedRegionId == mask.regionId,
                             onClick = { onSelectRegion(mask.regionId) },
-                            label = { Text("${mask.label} ($pct%)$lockTag") }
+                            label = { Text("${mask.label} ($pct%)$promptTag$lockTag") }
                         )
                     }
                 }

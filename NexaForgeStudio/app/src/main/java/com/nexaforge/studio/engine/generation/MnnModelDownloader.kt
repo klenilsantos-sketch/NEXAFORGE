@@ -58,6 +58,7 @@ class MnnModelDownloader(
         private const val BUFFER_BYTES = 64 * 1024
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val READ_TIMEOUT_MS = 20_000
+        private const val MAX_REDIRECTS = 5
 
         private val ALLOWED_HOSTS = setOf(
             "huggingface.co",
@@ -67,7 +68,8 @@ class MnnModelDownloader(
             "objects.githubusercontent.com",
             "release-assets.githubusercontent.com",
             "cdn-lfs.hf.co",
-            "cdn-lfs-us-1.hf.co"
+            "cdn-lfs-us-1.hf.co",
+            "cas-bridge.xethub.hf.co"
         )
 
         val OFFICIAL_FREE_CATALOG: List<DownloadableModelSpec> = listOf(
@@ -144,6 +146,18 @@ class MnnModelDownloader(
                 targetSubdir = "local_ai"
             ),
             DownloadableModelSpec(
+                id = "hair_segmenter",
+                displayName = "MediaPipe Hair Segmenter (IA 1 opcional)",
+                version = "float32",
+                format = ".tflite",
+                approximateSizeMb = 14L,
+                license = "Apache-2.0",
+                primaryUrl = "https://storage.googleapis.com/mediapipe-models/image_segmenter/hair_segmenter/float32/latest/hair_segmenter.tflite",
+                mirrorUrl = "https://huggingface.co/qualcomm/MediaPipe-Selfie-Segmentation/resolve/main/hair_segmenter.tflite",
+                isArchiveZip = false,
+                targetSubdir = "local_ai"
+            ),
+            DownloadableModelSpec(
                 id = "u2net_human_seg",
                 displayName = "U2-Net Human Matting (IA 2 opcional)",
                 version = "v0.0.0",
@@ -189,7 +203,17 @@ class MnnModelDownloader(
             }
             val downloadedOk = downloadWithResume(spec.id, urlStr, tempFile, finalFile, onProgress)
             if (downloadedOk) {
+                if (isHtmlErrorPayload(finalFile)) {
+                    finalFile.delete()
+                    lastError = "O servidor retornou uma página HTML de erro em vez dos pesos binários ($urlStr)."
+                    continue
+                }
                 if (spec.isArchiveZip) {
+                    if (!isZipArchiveMagic(finalFile)) {
+                        finalFile.delete()
+                        lastError = "O arquivo baixado de $urlStr não é um pacote ZIP válido (assinatura PK ausente)."
+                        continue
+                    }
                     onProgress(
                         ModelDownloadProgress(
                             modelId = spec.id,
@@ -214,15 +238,20 @@ class MnnModelDownloader(
                             success = false,
                             modelId = spec.id,
                             installedDir = targetDir,
-                            message = "ZIP extraído, mas arquivos ausentes: ${readiness.missingFiles.joinToString(", ")}"
+                            message = "ZIP extraído, mas arquivos ausentes/corrompidos: ${readiness.missingFiles.joinToString(", ")}"
                         )
                     }
                 } else {
+                    if (finalFile.length() < 128L * 1024L) {
+                        finalFile.delete()
+                        lastError = "Arquivo binário baixado é muito pequeno (${finalFile.length()} bytes) para ser um peso válido."
+                        continue
+                    }
                     return@withContext ModelDownloadResult(
                         success = true,
                         modelId = spec.id,
                         installedDir = targetDir,
-                        message = "${spec.displayName} salvo em ${finalFile.absolutePath}."
+                        message = "${spec.displayName} salvo e validado em ${finalFile.absolutePath}."
                     )
                 }
             } else {
@@ -248,15 +277,34 @@ class MnnModelDownloader(
         var conn: HttpURLConnection? = null
         return try {
             val existingBytes = if (tempFile.exists()) tempFile.length() else 0L
-            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                instanceFollowRedirects = true
-                if (existingBytes > 0L) {
-                    setRequestProperty("Range", "bytes=$existingBytes-")
+            var currentUrl = urlStr
+            var redirects = 0
+            var code: Int
+
+            while (true) {
+                conn?.disconnect()
+                conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
+                    instanceFollowRedirects = false
+                    if (existingBytes > 0L) {
+                        setRequestProperty("Range", "bytes=$existingBytes-")
+                    }
                 }
+                code = conn.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val location = conn.getHeaderField("Location") ?: return false
+                    val resolved = URL(URL(currentUrl), location).toString()
+                    if (!isAllowedUrl(resolved) || redirects >= MAX_REDIRECTS) {
+                        return false
+                    }
+                    currentUrl = resolved
+                    redirects++
+                    continue
+                }
+                break
             }
-            val code = conn.responseCode
+
             if (code == 416) {
                 tempFile.renameTo(finalFile)
                 return true
@@ -288,7 +336,7 @@ class MnnModelDownloader(
                                 modelId = modelId,
                                 bytesDownloaded = downloaded,
                                 totalBytes = totalExpected,
-                                phaseLabel = "Baixando de fonte gratuita (${URL(urlStr).host})..."
+                                phaseLabel = "Baixando de fonte gratuita (${URL(currentUrl).host})..."
                             )
                         )
                     }
@@ -301,6 +349,26 @@ class MnnModelDownloader(
         } finally {
             conn?.disconnect()
         }
+    }
+
+    private fun isZipArchiveMagic(file: File): Boolean {
+        if (!file.isFile || file.length() < 4L) return false
+        return runCatching {
+            val magic = ByteArray(4)
+            val count = file.inputStream().use { it.read(magic) }
+            count >= 2 && magic[0] == 0x50.toByte() && magic[1] == 0x4B.toByte()
+        }.getOrDefault(false)
+    }
+
+    private fun isHtmlErrorPayload(file: File): Boolean {
+        if (!file.isFile || file.length() == 0L) return true
+        return runCatching {
+            val header = ByteArray(128)
+            val count = file.inputStream().use { it.read(header) }
+            if (count <= 0) return true
+            val text = String(header, 0, count, Charsets.UTF_8).trimStart().lowercase()
+            text.startsWith("<!doctype") || text.startsWith("<html") || text.startsWith("<head")
+        }.getOrDefault(false)
     }
 
     private fun extractZipFlattenNested(zipFile: File, targetDir: File) {

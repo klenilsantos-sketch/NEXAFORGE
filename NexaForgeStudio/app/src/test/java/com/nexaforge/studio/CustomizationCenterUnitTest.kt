@@ -20,6 +20,26 @@ class CustomizationCenterUnitTest {
     val tempFolder = TemporaryFolder()
 
     @Test
+    fun sourceCatalog_hasExactlyFiveCategoriesAndFifteenExplicitMotorSubtopics() {
+        val categories = SourceModule.entries
+        assertEquals(5, categories.size)
+        assertEquals(
+            listOf("Motor", "Interface", "Funções", "Backend", "IA e Modelos"),
+            categories.map { it.label }
+        )
+
+        val motorEntries = SourceCatalog.builtInEntries.filter { it.module == SourceModule.MOTOR }
+        assertEquals(15, motorEntries.size)
+        assertTrue(motorEntries.all { it.subtopicTitle.isNotBlank() })
+        assertTrue(motorEntries.first().subtopicTitle.contains("Motor Central de Geração e Edição"))
+        assertTrue(motorEntries.first().relativePath.endsWith("MotorCentralGeracaoEdicao.kt"))
+
+        // Nenhum relativePath duplicado no catálogo base
+        val uniquePaths = SourceCatalog.builtInEntries.map { it.relativePath }.toSet()
+        assertEquals(SourceCatalog.builtInEntries.size, uniquePaths.size)
+    }
+
+    @Test
     fun sourceCatalog_blocksPathTraversalAndProtectsCoreFilesFromDeletion() {
         var blockedTraversal = false
         try {
@@ -31,12 +51,13 @@ class CustomizationCenterUnitTest {
         }
         assertTrue("Travessia de caminho '../' deve ser bloqueada", blockedTraversal)
 
-        val coreEntry = SourceCatalog.builtInEntries.first {
-            it.relativePath.endsWith("PatchRepository.kt")
+        val corePaths = listOf("MotorCentralGeracaoEdicao.kt", "PatchRepository.kt", "SourceCatalog.kt")
+        corePaths.forEach { fileName ->
+            val entry = SourceCatalog.builtInEntries.first { it.relativePath.endsWith(fileName) }
+            val (canDeleteCore, msg) = SourceCatalog.canSafelyDelete(entry)
+            assertFalse("Arquivo protegido $fileName não pode ser excluído", canDeleteCore)
+            assertTrue(msg.contains("protegido"))
         }
-        val (canDeleteCore, msg) = SourceCatalog.canSafelyDelete(coreEntry)
-        assertFalse("Arquivo protegido do núcleo não pode ser excluído", canDeleteCore)
-        assertTrue(msg.contains("protegido"))
     }
 
     @Test
@@ -139,7 +160,7 @@ class CustomizationCenterUnitTest {
             author = "dev"
         )
         assertTrue(created.accepted)
-        assertTrue(repo.listCatalogFiles(SourceModule.PYTHON_COMPAT).any { it.relativePath == pluginPath })
+        assertTrue(repo.listCatalogFiles(SourceModule.FUNCOES).any { it.relativePath == pluginPath })
 
         // Exporta patch e valida que exclui fotos pessoais e verifica SHA-256 no import
         val exported = repo.exportPatchBundle(
@@ -160,7 +181,7 @@ class CustomizationCenterUnitTest {
         // Exclusão segura remove plugin criado pelo usuário após backup automático
         val (deleted, _) = repo.safeDeleteFile(pluginPath, "dev")
         assertTrue(deleted)
-        assertFalse(repo.listCatalogFiles(SourceModule.PYTHON_COMPAT).any { it.relativePath == pluginPath })
+        assertFalse(repo.listCatalogFiles(SourceModule.FUNCOES).any { it.relativePath == pluginPath })
     }
 
     @Test

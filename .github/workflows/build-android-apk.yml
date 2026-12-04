@@ -17,16 +17,16 @@ jobs:
 
     steps:
       - name: Baixar código do repositório
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Configurar JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: Configurar Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
       - name: Instalar componentes SDK, NDK e CMake 3.22.1
         run: |
@@ -62,18 +62,18 @@ jobs:
           find app/src/main/cpp/third_party -name gradle-wrapper.jar -delete
 
       - name: Configurar cache do Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-root-directory: NexaForgeStudio
           validate-wrappers: false
 
       - name: Preparar keystore de Release (quando configurado em Secrets)
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "${{ runner.temp }}/release.keystore"
-          echo "ANDROID_KEYSTORE_PATH=${{ runner.temp }}/release.keystore" >> "$GITHUB_ENV"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "${{ runner.temp }}/release.keystore"
+            echo "ANDROID_KEYSTORE_PATH=${{ runner.temp }}/release.keystore" >> "$GITHUB_ENV"
+          fi
 
       - name: Executar testes unitários Android (Debug)
         working-directory: NexaForgeStudio
@@ -102,14 +102,14 @@ jobs:
           done
 
       - name: Publicar Artifact — Debug APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nexaforge-studio-debug-apk
           path: NexaForgeStudio/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
       - name: Publicar Artifact — Release APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nexaforge-studio-release-apk
           path: NexaForgeStudio/app/build/outputs/apk/release/*.apk

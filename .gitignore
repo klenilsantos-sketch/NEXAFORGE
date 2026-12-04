@@ -6,3 +6,35 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Pesos neurais pesados (>100 MB, incompatíveis com limite de arquivo do GitHub)
+# Use `bash scripts/download_local_models.sh` após clonar o repositório.
+local_models/
+*.onnx
+*.onnx_data
+*.safetensors
+*.ckpt
+*.mnn
+*.tflite
+*.pt
+*.pth
+
+# Estado e saídas locais de runtime Web/Node
+nexaforge_customization_state.json
+tests/outputs/
+
+# Artefatos locais Android / Gradle / Signing
+NexaForgeStudio/.gradle/
+NexaForgeStudio/build/
+NexaForgeStudio/app/build/
+NexaForgeStudio/.cxx/
+NexaForgeStudio/.externalNativeBuild/
+NexaForgeStudio/local.properties
+NexaForgeStudio/app/src/main/cpp/third_party/
+.idea/
+*.iml
+*.apk
+*.aab
+*.apks
+*.jks
+*.keystore

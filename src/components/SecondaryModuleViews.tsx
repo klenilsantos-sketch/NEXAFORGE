@@ -50,16 +50,17 @@ import { importImageFileToCanvas } from './imageProcessingWeb';
 import { StatusStrip } from './ScreenCatalogViews';
 import { openWebDiagnosticsHistory, reportWebDiagnosticError } from '../engine/diagnosticsBus';
 import {
-  beginRestrictionsEditAuthorization,
-  cancelRestrictionsAuthentication,
-  cancelRestrictionsConfirmation,
-  createInitialRestrictionsAccessState,
+  buildAdminAuthHeaders,
+  ControlCenterModuleArea,
+  fetchControlCenterAuthStatus,
+  fetchControlCenterModules,
   isCentralRestrictionsCatalogItem,
-  lockRestrictionsEditSession,
-  proceedRestrictionsToAuthentication,
-  RESTRICTIONS_CONFIRMATION_MESSAGE,
-  RestrictionsAccessState,
-  submitRestrictionsCredentials,
+  loginControlCenterAdmin,
+  logoutControlCenterAdmin,
+  RestrictionsAdminAuthStatus,
+  rollbackControlCenterModule,
+  saveControlCenterModule,
+  setupControlCenterAdmin,
 } from '../engine/restrictionsAccessGuard';
 
 interface CommonViewProps {
@@ -1559,6 +1560,7 @@ export const SettingsBackupsView: React.FC<SettingsBackupsViewProps> = ({
 };
 
 interface CustomizationViewProps extends CommonViewProps {
+  initialTab?: 'Catálogo' | 'Central de Controle';
   restrictionProfiles: RestrictionProfileConfig[];
   activeRestrictionProfileId: RestrictionProfileConfig['id'];
   onUpdateRestrictions: (
@@ -1677,12 +1679,13 @@ function computeLineDiff(beforeText: string, afterText: string): {
 }
 
 export const CustomizationView: React.FC<CustomizationViewProps> = ({
+  initialTab = 'Catálogo',
   restrictionProfiles,
   activeRestrictionProfileId,
   onUpdateRestrictions,
   onActionNotice,
 }) => {
-  const [mainTab, setMainTab] = useState<'Catálogo' | 'Restrições'>('Catálogo');
+  const [mainTab, setMainTab] = useState<'Catálogo' | 'Central de Controle'>(initialTab);
   const [groups, setGroups] = useState<CatalogClassificationGroup[]>([]);
   const [deletedItems, setDeletedItems] = useState<DeletedCatalogEntrySummary[]>([]);
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
@@ -1702,56 +1705,102 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
   );
   const [isLoading, setIsLoading] = useState(false);
 
-  // Estados da aba Restrições e Proteção Local em 3 etapas
-  const [newRuleTitle, setNewRuleTitle] = useState('');
-  const [newRuleTerms, setNewRuleTerms] = useState('');
-  const [newRuleScope, setNewRuleScope] = useState<RestrictionRuleItem['scope']>('Prompt');
-  const [restrictionsAccess, setRestrictionsAccess] = useState<RestrictionsAccessState>(() =>
-    createInitialRestrictionsAccessState()
-  );
+  // Autenticação administrativa (token mantido exclusivamente na memória React)
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const adminTokenRef = useRef<string | null>(null);
+  adminTokenRef.current = adminToken;
+  const [authStatus, setAuthStatus] = useState<RestrictionsAdminAuthStatus>({
+    configured: false,
+    envManaged: false,
+    authenticated: false,
+    adminUsername: null,
+    sessionExpiresAtIso: null,
+    attemptHistory: [],
+  });
   const [authUsername, setAuthUsername] = useState('');
   const [authPassword, setAuthPassword] = useState('');
   const [showAuthPassword, setShowAuthPassword] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [showCatalogAuthModal, setShowCatalogAuthModal] = useState(false);
 
-  // Editor dedicado do código-fonte central de restrições (painel RESTRIÇÕES)
-  const [restCodeItem, setRestCodeItem] = useState<CatalogItemDetail | null>(null);
-  const [restEditorCode, setRestEditorCode] = useState('');
-  const [restUndoStack, setRestUndoStack] = useState<string[]>([]);
-  const [restRedoStack, setRestRedoStack] = useState<string[]>([]);
-  const [restSaveReason, setRestSaveReason] = useState('Atualização protegida de restrições');
-  const [restShowDiff, setRestShowDiff] = useState(false);
-  const [restShowSearchReplace, setRestShowSearchReplace] = useState(false);
-  const [restFindQuery, setRestFindQuery] = useState('');
-  const [restReplaceValue, setRestReplaceValue] = useState('');
-  const [restShowCreateFn, setRestShowCreateFn] = useState(false);
-  const [restNewFnName, setRestNewFnName] = useState('');
-  const [restNewFnCode, setRestNewFnCode] = useState(
-    'fun regraPersonalizada(entrada: String): Boolean {\n    return entrada.isNotBlank()\n}'
-  );
+  // Área A — MOTOR DE GERAÇÃO E SUAS RESTRIÇÕES (estado independente)
+  const [genModule, setGenModule] = useState<ControlCenterModuleArea | null>(null);
+  const [genEditorCode, setGenEditorCode] = useState('');
+  const [genUndoStack, setGenUndoStack] = useState<string[]>([]);
+  const [genRedoStack, setGenRedoStack] = useState<string[]>([]);
+  const [genSaveReason, setGenSaveReason] = useState('Ajuste no Motor de Geração');
+  const [genShowDiff, setGenShowDiff] = useState(false);
+  const [genViewMode, setGenViewMode] = useState<'Visualizar' | 'Editar'>('Visualizar');
 
-  // Encerra sessão autorizada automaticamente ao sair da Central de Personalização
+  // Área B — MOTOR DE MÁSCARAS E SUAS RESTRIÇÕES (estado independente)
+  const [maskModule, setMaskModule] = useState<ControlCenterModuleArea | null>(null);
+  const [maskEditorCode, setMaskEditorCode] = useState('');
+  const [maskUndoStack, setMaskUndoStack] = useState<string[]>([]);
+  const [maskRedoStack, setMaskRedoStack] = useState<string[]>([]);
+  const [maskSaveReason, setMaskSaveReason] = useState('Ajuste no Motor de Máscaras');
+  const [maskShowDiff, setMaskShowDiff] = useState(false);
+  const [maskViewMode, setMaskViewMode] = useState<'Visualizar' | 'Editar'>('Visualizar');
+
+  // Regras configuráveis de perfil dentro da Central de Controle autenticada
+  const [newRuleTitle, setNewRuleTitle] = useState('');
+  const [newRuleTerms, setNewRuleTerms] = useState('');
+  const [newRuleScope, setNewRuleScope] = useState<RestrictionRuleItem['scope']>('Prompt');
+
+  useEffect(() => {
+    setMainTab(initialTab);
+  }, [initialTab]);
+
+  // Encerra sessão administrativa no servidor ao desmontar a tela
   useEffect(() => {
     return () => {
-      setRestrictionsAccess((prev) =>
-        lockRestrictionsEditSession(prev, 'Saída do painel Restrições.')
-      );
+      const activeTok = adminTokenRef.current;
+      if (activeTok) {
+        void logoutControlCenterAdmin(activeTok).catch(() => {});
+      }
     };
   }, []);
 
-  const fetchCentralRestrictionsCode = useCallback(async () => {
+  const refreshAuthStatus = useCallback(async (tok?: string | null) => {
     try {
-      const resp = await fetch('/api/customization/item?id=rest_general');
-      const data = await resp.json();
-      if (resp.ok) {
-        setRestCodeItem(data);
-        setRestEditorCode(data.code || '');
-        setRestUndoStack([]);
-        setRestRedoStack([]);
-      }
+      const status = await fetchControlCenterAuthStatus(tok);
+      setAuthStatus(status);
     } catch {
-      // ignora erro transitório de carregamento inicial
+      // mantém status atual em falha transitória
     }
   }, []);
+
+  const loadControlCenterModules = useCallback(
+    async (tok: string) => {
+      setIsLoading(true);
+      try {
+        const data = await fetchControlCenterModules(tok);
+        setGenModule(data.generation);
+        setGenEditorCode(data.generation.code);
+        setGenUndoStack([]);
+        setGenRedoStack([]);
+
+        setMaskModule(data.mask);
+        setMaskEditorCode(data.mask.code);
+        setMaskUndoStack([]);
+        setMaskRedoStack([]);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg === 'AUTH_REQUIRED') {
+          setAdminToken(null);
+          setGenModule(null);
+          setMaskModule(null);
+          setAuthError('Sessão expirada. Faça login administrativo novamente.');
+          await refreshAuthStatus(null);
+        } else {
+          onActionNotice(msg || 'Erro ao carregar módulos da Central de Controle.');
+        }
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [onActionNotice, refreshAuthStatus]
+  );
 
   const fetchCatalog = useCallback(async () => {
     setIsLoading(true);
@@ -1784,207 +1833,160 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
 
   useEffect(() => {
     void fetchCatalog();
-    void fetchCentralRestrictionsCode();
-  }, [fetchCatalog, fetchCentralRestrictionsCode]);
+    void refreshAuthStatus(adminTokenRef.current);
+  }, [fetchCatalog, refreshAuthStatus]);
 
-  const requestRestrictionsUnlock = (targetDesc: string) => {
-    setRestrictionsAccess((prev) => beginRestrictionsEditAuthorization(prev, targetDesc));
-  };
-
-  const handleConfirmRestrictionsStep1 = () => {
-    setAuthPassword('');
-    setRestrictionsAccess((prev) => proceedRestrictionsToAuthentication(prev));
-  };
-
-  const handleCancelRestrictionsStep1 = () => {
-    setRestrictionsAccess((prev) => cancelRestrictionsConfirmation(prev));
-    onActionNotice('Edição de restrições cancelada.');
-  };
-
-  const handleCancelRestrictionsStep2 = () => {
-    setAuthPassword('');
-    setRestrictionsAccess((prev) => cancelRestrictionsAuthentication(prev));
-    onActionNotice('Autenticação local cancelada; painel mantido em somente visualização.');
-  };
-
-  const handleSubmitRestrictionsStep2 = (e: React.FormEvent) => {
+  const handleAdminAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const { granted, nextState } = submitRestrictionsCredentials(
-      restrictionsAccess,
-      authUsername,
-      authPassword
-    );
-    setRestrictionsAccess(nextState);
-    if (granted) {
+    setAuthError(null);
+    setAuthBusy(true);
+    try {
+      const isInitialSetup = !authStatus.configured;
+      const result = isInitialSetup
+        ? await setupControlCenterAdmin(authUsername, authPassword)
+        : await loginControlCenterAdmin(authUsername, authPassword);
+
+      if (!result.ok || !result.token) {
+        setAuthError(result.error || 'Falha na autenticação administrativa.');
+        if (result.attemptHistory) {
+          setAuthStatus((prev) => ({
+            ...prev,
+            attemptHistory: result.attemptHistory!,
+          }));
+        }
+        if (result.requiresSetup) {
+          setAuthStatus((prev) => ({ ...prev, configured: false }));
+        }
+        onActionNotice(result.error || 'Acesso negado.');
+        return;
+      }
+
+      setAdminToken(result.token);
       setAuthPassword('');
-      onActionNotice('Autenticação local aprovada. Editor completo de restrições liberado.');
+      setShowCatalogAuthModal(false);
+      setAuthStatus((prev) => ({
+        ...prev,
+        configured: true,
+        authenticated: true,
+        adminUsername: result.adminUsername || authUsername.trim(),
+        attemptHistory: result.attemptHistory ?? prev.attemptHistory,
+      }));
+      await loadControlCenterModules(result.token);
+      onActionNotice('Login administrativo aprovado na Central de Controle das Restrições.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleAdminLogout = async () => {
+    const tok = adminToken;
+    setAdminToken(null);
+    setGenModule(null);
+    setGenEditorCode('');
+    setMaskModule(null);
+    setMaskEditorCode('');
+    setGenViewMode('Visualizar');
+    setMaskViewMode('Visualizar');
+    const res = await logoutControlCenterAdmin(tok).catch(() => ({ attemptHistory: [] }));
+    setAuthStatus((prev) => ({
+      ...prev,
+      authenticated: false,
+      adminUsername: null,
+      attemptHistory: res.attemptHistory.length > 0 ? res.attemptHistory : prev.attemptHistory,
+    }));
+    onActionNotice('Sessão administrativa encerrada.');
+  };
+
+  const handleModuleCopy = async (codeText: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(codeText);
+      onActionNotice(`Código de "${label}" copiado com sucesso.`);
+    } catch {
+      onActionNotice(`Selecione o texto em "${label}" para copiar manualmente.`);
+    }
+  };
+
+  const mutateModuleCode = (moduleKey: 'generation' | 'mask', nextCode: string) => {
+    if (moduleKey === 'generation') {
+      if (nextCode === genEditorCode) return;
+      setGenUndoStack((prev) => [...prev.slice(-24), genEditorCode]);
+      setGenRedoStack([]);
+      setGenEditorCode(nextCode);
     } else {
-      onActionNotice(nextState.errorMessage || 'Acesso negado.');
+      if (nextCode === maskEditorCode) return;
+      setMaskUndoStack((prev) => [...prev.slice(-24), maskEditorCode]);
+      setMaskRedoStack([]);
+      setMaskEditorCode(nextCode);
     }
   };
 
-  const handleLockRestrictionsSession = (reason = 'Sessão de edição encerrada pelo usuário.') => {
-    setRestrictionsAccess((prev) => lockRestrictionsEditSession(prev, reason));
-    setRestShowSearchReplace(false);
-    setRestShowCreateFn(false);
-    onActionNotice('Sessão de edição das restrições encerrada e bloqueada novamente.');
-  };
-
-  const applyRestCodeMutation = (nextCode: string, notice?: string) => {
-    if (!restrictionsAccess.isEditUnlocked) {
-      requestRestrictionsUnlock('Edição do código central de restrições');
+  const handleSaveModule = async (moduleKey: 'generation' | 'mask') => {
+    if (!adminToken) {
+      setShowCatalogAuthModal(true);
       return;
     }
-    if (nextCode === restEditorCode) return;
-    setRestUndoStack((prev) => [...prev.slice(-24), restEditorCode]);
-    setRestRedoStack([]);
-    setRestEditorCode(nextCode);
-    if (notice) onActionNotice(notice);
-  };
-
-  const handleRestUndo = () => {
-    if (!restrictionsAccess.isEditUnlocked || restUndoStack.length === 0) return;
-    const prevCode = restUndoStack[restUndoStack.length - 1];
-    setRestUndoStack((prev) => prev.slice(0, -1));
-    setRestRedoStack((prev) => [...prev.slice(-24), restEditorCode]);
-    setRestEditorCode(prevCode);
-    onActionNotice('Alteração desfeita no editor de restrições.');
-  };
-
-  const handleRestRedo = () => {
-    if (!restrictionsAccess.isEditUnlocked || restRedoStack.length === 0) return;
-    const nextCode = restRedoStack[restRedoStack.length - 1];
-    setRestRedoStack((prev) => prev.slice(0, -1));
-    setRestUndoStack((prev) => [...prev.slice(-24), restEditorCode]);
-    setRestEditorCode(nextCode);
-    onActionNotice('Alteração refeita no editor de restrições.');
-  };
-
-  const handleRestSearchReplace = (replaceAll: boolean) => {
-    if (!restrictionsAccess.isEditUnlocked) {
-      requestRestrictionsUnlock('Pesquisar e substituir no código de restrições');
-      return;
-    }
-    if (!restFindQuery) {
-      onActionNotice('Informe o trecho a pesquisar.');
-      return;
-    }
-    if (!restEditorCode.includes(restFindQuery)) {
-      onActionNotice(`Trecho "${restFindQuery}" não encontrado.`);
-      return;
-    }
-    const updated = replaceAll
-      ? restEditorCode.split(restFindQuery).join(restReplaceValue)
-      : restEditorCode.replace(restFindQuery, restReplaceValue);
-    applyRestCodeMutation(
-      updated,
-      replaceAll
-        ? `Todas as ocorrências de "${restFindQuery}" substituídas.`
-        : `Primeira ocorrência de "${restFindQuery}" substituída.`
-    );
-  };
-
-  const handleRestAddFunction = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!restrictionsAccess.isEditUnlocked) {
-      requestRestrictionsUnlock('Adicionar função nas restrições');
-      return;
-    }
-    const snippet = restNewFnCode.trim();
-    if (!snippet) return;
-    const header = restNewFnName.trim() ? `\n// Função adicionada: ${restNewFnName.trim()}\n` : '\n';
-    applyRestCodeMutation(`${restEditorCode}${header}${snippet}\n`, 'Função adicionada ao editor. Clique em Validar e Salvar.');
-    setRestNewFnName('');
-    setRestShowCreateFn(false);
-  };
-
-  const handleRestCreateBackup = async () => {
-    if (!restrictionsAccess.isEditUnlocked) {
-      requestRestrictionsUnlock('Criar backup do código de restrições');
-      return;
-    }
-    if (!restCodeItem) return;
     setIsLoading(true);
     try {
-      const resp = await fetch('/api/customization/backup', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          id: restCodeItem.id,
-          code: restEditorCode,
-          reason: restSaveReason || 'Backup manual no painel Restrições',
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Falha ao criar backup.');
-      onActionNotice(data.message);
-      await fetchCentralRestrictionsCode();
-    } catch (err) {
-      onActionNotice(err instanceof Error ? err.message : 'Erro ao criar backup.');
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const handleRestSaveCode = async () => {
-    if (!restrictionsAccess.isEditUnlocked) {
-      requestRestrictionsUnlock('Salvar código central de restrições');
-      return;
-    }
-    if (!restCodeItem) return;
-    setIsLoading(true);
-    try {
-      const resp = await fetch('/api/customization/save', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          id: restCodeItem.id,
-          code: restEditorCode,
-          reason: restSaveReason,
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Falha na validação/salvamento.');
-      onActionNotice(data.message);
+      const code = moduleKey === 'generation' ? genEditorCode : maskEditorCode;
+      const reason = moduleKey === 'generation' ? genSaveReason : maskSaveReason;
+      const res = await saveControlCenterModule(adminToken, moduleKey, code, reason);
+      onActionNotice(res.message);
+      await loadControlCenterModules(adminToken);
       await fetchCatalog();
-      await fetchCentralRestrictionsCode();
     } catch (err) {
-      onActionNotice(err instanceof Error ? err.message : 'Erro ao salvar restrições.');
+      const msg = err instanceof Error ? err.message : 'Erro ao salvar módulo.';
+      if (msg === 'AUTH_REQUIRED') {
+        setAdminToken(null);
+        setAuthError('Sessão administrativa expirada. Entre novamente.');
+      } else {
+        onActionNotice(msg);
+      }
     } finally {
       setIsLoading(false);
     }
   };
 
-  const handleRestRollback = async (versionId?: string) => {
-    if (!restrictionsAccess.isEditUnlocked) {
-      requestRestrictionsUnlock('Restaurar versão anterior das restrições');
-      return;
-    }
-    if (!restCodeItem) return;
+  const handleRollbackModule = async (
+    moduleKey: 'generation' | 'mask',
+    versionId?: string
+  ) => {
+    if (!adminToken) return;
     setIsLoading(true);
     try {
-      const resp = await fetch('/api/customization/rollback', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: restCodeItem.id, versionId }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Falha ao restaurar versão.');
-      onActionNotice(data.message);
-      await fetchCentralRestrictionsCode();
+      const res = await rollbackControlCenterModule(adminToken, moduleKey, versionId);
+      onActionNotice(res.message);
+      await loadControlCenterModules(adminToken);
+      await fetchCatalog();
     } catch (err) {
-      onActionNotice(err instanceof Error ? err.message : 'Erro ao restaurar versão.');
+      const msg = err instanceof Error ? err.message : 'Erro ao restaurar versão.';
+      if (msg === 'AUTH_REQUIRED') {
+        setAdminToken(null);
+      } else {
+        onActionNotice(msg);
+      }
     } finally {
       setIsLoading(false);
     }
   };
 
   const openItemEditor = async (itemId: string) => {
+    if (isCentralRestrictionsCatalogItem(itemId, null) && !adminToken) {
+      setShowCatalogAuthModal(true);
+      onActionNotice('Login administrativo necessário para visualizar/editar módulos de restrição.');
+      return;
+    }
     setIsLoading(true);
     setShowDiff(false);
     try {
-      const resp = await fetch(`/api/customization/item?id=${encodeURIComponent(itemId)}`);
+      const resp = await fetch(`/api/customization/item?id=${encodeURIComponent(itemId)}`, {
+        headers: adminToken ? { Authorization: `Bearer ${adminToken}` } : undefined,
+      });
       const data = await resp.json();
+      if (resp.status === 401) {
+        setAdminToken(null);
+        setShowCatalogAuthModal(true);
+        throw new Error(data.error || 'Autenticação administrativa necessária.');
+      }
       if (!resp.ok) throw new Error(data.error || 'Falha ao abrir código.');
       setSelectedItem(data);
       setEditorCode(data.code || '');
@@ -2006,18 +2008,19 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
 
   const handleSaveCode = async () => {
     if (!selectedItem) return;
-    if (
-      isCentralRestrictionsCatalogItem(selectedItem.id, selectedItem.relativePath) &&
-      !restrictionsAccess.isEditUnlocked
-    ) {
-      requestRestrictionsUnlock(`Salvar código de restrições (${selectedItem.name})`);
+    const requiresAdmin = isCentralRestrictionsCatalogItem(
+      selectedItem.id,
+      selectedItem.relativePath
+    );
+    if (requiresAdmin && !adminToken) {
+      setShowCatalogAuthModal(true);
       return;
     }
     setIsLoading(true);
     try {
       const resp = await fetch('/api/customization/save', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildAdminAuthHeaders(requiresAdmin ? adminToken : null),
         body: JSON.stringify({
           id: selectedItem.id,
           code: editorCode,
@@ -2025,6 +2028,11 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
         }),
       });
       const data = await resp.json();
+      if (resp.status === 401) {
+        setAdminToken(null);
+        setShowCatalogAuthModal(true);
+        throw new Error(data.error || 'Autenticação administrativa necessária.');
+      }
       if (!resp.ok) throw new Error(data.error || 'Falha na validação/salvamento.');
       onActionNotice(data.message);
       await fetchCatalog();
@@ -2104,14 +2112,24 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
   const handleRollbackItem = async (versionId?: string, overrideId?: string) => {
     const targetId = overrideId || selectedItem?.id;
     if (!targetId) return;
+    const requiresAdmin = isCentralRestrictionsCatalogItem(targetId, null);
+    if (requiresAdmin && !adminToken) {
+      setShowCatalogAuthModal(true);
+      return;
+    }
     setIsLoading(true);
     try {
       const resp = await fetch('/api/customization/rollback', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildAdminAuthHeaders(requiresAdmin ? adminToken : null),
         body: JSON.stringify({ id: targetId, versionId }),
       });
       const data = await resp.json();
+      if (resp.status === 401) {
+        setAdminToken(null);
+        setShowCatalogAuthModal(true);
+        throw new Error(data.error || 'Autenticação administrativa necessária.');
+      }
       if (!resp.ok) throw new Error(data.error || 'Falha no rollback.');
       onActionNotice(data.message);
       await fetchCatalog();
@@ -2137,11 +2155,15 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
   const handleCreateFunction = async (e: React.FormEvent) => {
     e.preventDefault();
     const targetCatalogId = selectedGroupId || groups[0]?.id || 'cat_generation';
+    if (targetCatalogId === 'cat_restrictions' && !adminToken) {
+      setShowCatalogAuthModal(true);
+      return;
+    }
     setIsLoading(true);
     try {
       const resp = await fetch('/api/customization/create', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildAdminAuthHeaders(adminToken),
         body: JSON.stringify({
           catalogId: targetCatalogId,
           name: newFnName,
@@ -2180,11 +2202,15 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
     nextProfiles: RestrictionProfileConfig[],
     noticeMsg: string
   ) => {
+    if (!adminToken) {
+      setShowCatalogAuthModal(true);
+      return;
+    }
     onUpdateRestrictions(nextActiveId, nextProfiles);
     try {
       const resp = await fetch('/api/customization/restrictions', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildAdminAuthHeaders(adminToken),
         body: JSON.stringify({
           activeProfileId: nextActiveId,
           profiles: nextProfiles,
@@ -2192,6 +2218,9 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
       });
       if (!resp.ok) {
         const errData = await resp.json().catch(() => ({}));
+        if (resp.status === 401) {
+          setAdminToken(null);
+        }
         reportWebDiagnosticError({
           title: 'Falha ao persistir regras de restrição',
           whereHappened: 'SecondaryModuleViews.tsx -> CustomizationView.persistRestrictions',
@@ -2199,6 +2228,8 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
           whatCaused: errData?.error || `Servidor retornou HTTP ${resp.status}.`,
           triggeringCall: `POST /api/customization/restrictions (profile=${nextActiveId})`,
         });
+        onActionNotice(errData?.error || 'Falha ao salvar perfil.');
+        return;
       }
       onActionNotice(noticeMsg);
     } catch (err) {
@@ -2234,29 +2265,259 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
         .filter((g) => g.title.toLowerCase().includes(q) || g.items.length > 0)
     : groups;
 
+  const renderIndependentModuleArea = (
+    moduleKey: 'generation' | 'mask',
+    areaTitle: string,
+    areaSubtitle: string,
+    moduleData: ControlCenterModuleArea | null,
+    code: string,
+    undoLen: number,
+    redoLen: number,
+    viewMode: 'Visualizar' | 'Editar',
+    setViewMode: (m: 'Visualizar' | 'Editar') => void,
+    showModuleDiff: boolean,
+    setShowModuleDiff: (v: boolean) => void,
+    reasonVal: string,
+    setReasonVal: (v: string) => void
+  ) => (
+    <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-3.5 text-xs dark:border-slate-800 dark:bg-slate-900">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <p className="text-xs font-bold text-[#1A365D] dark:text-sky-300">{areaTitle}</p>
+          <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-300">{areaSubtitle}</p>
+          {moduleData && (
+            <p className="mt-1 font-mono text-[10px] text-slate-500">
+              {moduleData.relativePath} • {code.split('\n').length} linhas • SHA-256{' '}
+              {moduleData.sha256.slice(0, 12)}...
+            </p>
+          )}
+        </div>
+        <span
+          className={`shrink-0 rounded px-2 py-0.5 text-[10px] font-semibold ${
+            viewMode === 'Editar'
+              ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200'
+              : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+          }`}
+        >
+          {viewMode === 'Editar' ? 'Modo Edição' : 'Visualização'}
+        </span>
+      </div>
+
+      {/* Ações principais explícitas de cada área: Visualizar, Editar, Copiar, Salvar alterações */}
+      <div className="grid grid-cols-4 gap-1.5">
+        <button
+          type="button"
+          onClick={() => {
+            setShowModuleDiff(false);
+            setViewMode('Visualizar');
+          }}
+          className={`flex items-center justify-center gap-1 rounded-lg border py-1.5 text-[11px] font-semibold ${
+            viewMode === 'Visualizar' && !showModuleDiff
+              ? 'border-[#1A365D] bg-[#1A365D] text-white'
+              : 'border-slate-300 text-slate-700 dark:border-slate-700 dark:text-slate-200'
+          }`}
+        >
+          <Eye className="h-3 w-3" />
+          Visualizar
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setShowModuleDiff(false);
+            setViewMode('Editar');
+          }}
+          className={`flex items-center justify-center gap-1 rounded-lg border py-1.5 text-[11px] font-semibold ${
+            viewMode === 'Editar' && !showModuleDiff
+              ? 'border-[#1A365D] bg-[#1A365D] text-white'
+              : 'border-slate-300 text-slate-700 dark:border-slate-700 dark:text-slate-200'
+          }`}
+        >
+          <Code2 className="h-3 w-3" />
+          Editar
+        </button>
+        <button
+          type="button"
+          onClick={() => void handleModuleCopy(code, areaTitle)}
+          className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 py-1.5 text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:text-slate-200"
+        >
+          <Copy className="h-3 w-3" />
+          Copiar
+        </button>
+        <button
+          type="button"
+          disabled={isLoading || !moduleData}
+          onClick={() => void handleSaveModule(moduleKey)}
+          className="flex items-center justify-center gap-1 rounded-lg bg-[#1A365D] py-1.5 text-[11px] font-semibold text-white disabled:opacity-45"
+        >
+          <Save className="h-3 w-3" />
+          Salvar
+        </button>
+      </div>
+
+      {/* Ferramentas auxiliares: Desfazer, Refazer, Diff vs base */}
+      <div className="grid grid-cols-3 gap-1.5">
+        <button
+          type="button"
+          disabled={undoLen === 0 || viewMode !== 'Editar'}
+          onClick={() => {
+            if (moduleKey === 'generation') {
+              const prev = genUndoStack[genUndoStack.length - 1];
+              setGenUndoStack((s) => s.slice(0, -1));
+              setGenRedoStack((s) => [...s.slice(-24), genEditorCode]);
+              setGenEditorCode(prev);
+            } else {
+              const prev = maskUndoStack[maskUndoStack.length - 1];
+              setMaskUndoStack((s) => s.slice(0, -1));
+              setMaskRedoStack((s) => [...s.slice(-24), maskEditorCode]);
+              setMaskEditorCode(prev);
+            }
+          }}
+          className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 py-1 text-[10px] font-medium disabled:opacity-40 dark:border-slate-700"
+        >
+          <Undo2 className="h-3 w-3" />
+          Desfazer
+        </button>
+        <button
+          type="button"
+          disabled={redoLen === 0 || viewMode !== 'Editar'}
+          onClick={() => {
+            if (moduleKey === 'generation') {
+              const next = genRedoStack[genRedoStack.length - 1];
+              setGenRedoStack((s) => s.slice(0, -1));
+              setGenUndoStack((s) => [...s.slice(-24), genEditorCode]);
+              setGenEditorCode(next);
+            } else {
+              const next = maskRedoStack[maskRedoStack.length - 1];
+              setMaskRedoStack((s) => s.slice(0, -1));
+              setMaskUndoStack((s) => [...s.slice(-24), maskEditorCode]);
+              setMaskEditorCode(next);
+            }
+          }}
+          className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 py-1 text-[10px] font-medium disabled:opacity-40 dark:border-slate-700"
+        >
+          <Redo2 className="h-3 w-3" />
+          Refazer
+        </button>
+        <button
+          type="button"
+          onClick={() => setShowModuleDiff(!showModuleDiff)}
+          className="rounded-lg border border-slate-300 py-1 text-[10px] font-medium dark:border-slate-700"
+        >
+          {showModuleDiff ? 'Ocultar Diff' : 'Ver Diff'}
+        </button>
+      </div>
+
+      {showModuleDiff && moduleData ? (
+        <div className="max-h-60 overflow-y-auto rounded-lg border border-slate-300 bg-slate-950 p-2 font-mono text-[10px] text-slate-200">
+          {computeLineDiff(moduleData.originalCode, code).lines
+            .slice(0, 180)
+            .map((entry, idx) => (
+              <div
+                key={`${moduleKey}_diff_${idx}`}
+                className={
+                  entry.kind === 'add'
+                    ? 'text-emerald-300'
+                    : entry.kind === 'del'
+                      ? 'text-rose-300'
+                      : 'text-slate-400'
+                }
+              >
+                {entry.kind === 'add' ? '+ ' : entry.kind === 'del' ? '- ' : '  '}
+                {entry.text}
+              </div>
+            ))}
+        </div>
+      ) : (
+        <textarea
+          rows={11}
+          readOnly={viewMode === 'Visualizar'}
+          value={code}
+          onChange={(e) => mutateModuleCode(moduleKey, e.target.value)}
+          aria-label={`Código de ${areaTitle}`}
+          className="w-full rounded-xl border border-slate-300 bg-slate-950 p-2.5 font-mono text-[11px] leading-relaxed text-slate-100 focus:border-[#1A365D] focus:outline-none dark:border-slate-700"
+        />
+      )}
+
+      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+        <input
+          type="text"
+          value={reasonVal}
+          onChange={(e) => setReasonVal(e.target.value)}
+          placeholder="Motivo da alteração"
+          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] sm:col-span-2 dark:border-slate-700 dark:bg-slate-950"
+        />
+        <button
+          type="button"
+          disabled={isLoading || !moduleData}
+          onClick={() => void handleRollbackModule(moduleKey)}
+          className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 py-1.5 text-[11px] font-medium text-slate-700 disabled:opacity-45 dark:border-slate-700 dark:text-slate-200"
+        >
+          <RotateCcw className="h-3 w-3" />
+          Restaurar base
+        </button>
+      </div>
+
+      <button
+        type="button"
+        disabled={isLoading || !moduleData}
+        onClick={() => void handleSaveModule(moduleKey)}
+        className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#1A365D] py-2 text-xs font-semibold text-white disabled:opacity-45"
+      >
+        <Save className="h-3.5 w-3.5" />
+        Salvar alterações ({moduleKey === 'generation' ? 'Motor de Geração' : 'Motor de Máscaras'})
+      </button>
+
+      {moduleData && moduleData.versions.length > 0 && (
+        <div className="max-h-28 space-y-1 overflow-y-auto rounded-lg border border-slate-200 p-2 dark:border-slate-800">
+          <p className="text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+            Versões salvas / backups automáticos ({moduleData.versions.length}):
+          </p>
+          {moduleData.versions.map((v) => (
+            <div key={v.versionId} className="flex items-center justify-between gap-2 text-[10px]">
+              <span className="truncate font-mono text-slate-500">
+                {v.savedAtIso} • {v.sha256.slice(0, 8)} • {v.reason}
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleRollbackModule(moduleKey, v.versionId)}
+                className="shrink-0 font-semibold text-[#1A365D] dark:text-sky-300"
+              >
+                Restaurar
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <div className="space-y-3">
       <StatusStrip
-        state={isLoading ? 'Processando' : 'Concluído'}
+        state={isLoading || authBusy ? 'Processando' : 'Concluído'}
         detail={
-          selectedItem
-            ? `${selectedItem.status} • ${selectedItem.language}`
-            : activeGroup
-              ? `Subcatálogo (${activeGroup.items.length} itens)`
-              : `${groups.length} classificações no catálogo`
+          mainTab === 'Central de Controle'
+            ? adminToken
+              ? `Central de Controle liberada (${authStatus.adminUsername || 'admin'})`
+              : 'Central de Controle das Restrições (Login obrigatório)'
+            : selectedItem
+              ? `${selectedItem.status} • ${selectedItem.language}`
+              : activeGroup
+                ? `Subcatálogo (${activeGroup.items.length} itens)`
+                : `${groups.length} classificações no catálogo`
         }
       />
 
       <div className="grid grid-cols-2 gap-1.5">
-        {(['Catálogo', 'Restrições'] as const).map((tab) => (
+        {(['Catálogo', 'Central de Controle'] as const).map((tab) => (
           <button
             key={tab}
             type="button"
             onClick={() => {
-              if (mainTab === 'Restrições' && tab !== 'Restrições' && restrictionsAccess.isEditUnlocked) {
-                handleLockRestrictionsSession('Saída da aba Restrições.');
-              }
               setMainTab(tab);
+              if (tab === 'Central de Controle' && adminToken) {
+                void loadControlCenterModules(adminToken);
+              }
             }}
             className={`rounded-lg border py-1.5 text-xs font-semibold ${
               mainTab === tab
@@ -2264,14 +2525,15 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
                 : 'border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
             }`}
           >
-            {tab === 'Catálogo' ? 'Catálogo, Subcatálogo e Código' : 'Restrições e Regras'}
+            {tab === 'Catálogo'
+              ? 'Catálogo e Códigos'
+              : 'CENTRAL DE CONTROLE DAS RESTRIÇÕES'}
           </button>
         ))}
       </div>
 
       {mainTab === 'Catálogo' && (
         <div className="space-y-2.5">
-          {/* NÍVEL 3: EDITOR DE CÓDIGO DO MOTOR GERAL OU PASSO SELECIONADO */}
           {selectedItem ? (
             <div className="space-y-2.5">
               <button
@@ -2314,24 +2576,21 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
               {(() => {
                 const isCatalogRestrictionsLocked =
                   isCentralRestrictionsCatalogItem(selectedItem.id, selectedItem.relativePath) &&
-                  !restrictionsAccess.isEditUnlocked;
+                  !adminToken;
                 return (
                   <>
                     {isCatalogRestrictionsLocked && (
                       <div className="rounded-xl border border-amber-300 bg-amber-50 p-2.5 text-xs dark:border-amber-800 dark:bg-amber-950/30">
                         <p className="flex items-center gap-1.5 font-bold text-amber-900 dark:text-amber-200">
                           <Lock className="h-3.5 w-3.5" />
-                          Código central de restrições protegido (somente leitura)
-                        </p>
-                        <p className="mt-0.5 text-[11px] text-amber-800 dark:text-amber-300">
-                          Conclua as 3 etapas locais para liberar a edição deste código.
+                          Módulo de restrições protegido por login administrativo
                         </p>
                         <button
                           type="button"
-                          onClick={() => requestRestrictionsUnlock(`Editar ${selectedItem.name}`)}
+                          onClick={() => setShowCatalogAuthModal(true)}
                           className="mt-2 w-full rounded-lg bg-[#1A365D] py-1.5 text-[11px] font-semibold text-white"
                         >
-                          Desbloquear edição das restrições
+                          Fazer login administrativo
                         </button>
                       </div>
                     )}
@@ -2410,11 +2669,6 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
                                   {entry.text}
                                 </div>
                               ))}
-                              {visibleLines.length > 300 && (
-                                <p className="pt-1 text-slate-400">
-                                  ... exibindo 300 de {visibleLines.length} linhas de diff.
-                                </p>
-                              )}
                             </div>
                           </div>
                         );
@@ -2424,13 +2678,7 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
                         rows={10}
                         readOnly={isCatalogRestrictionsLocked}
                         value={editorCode}
-                        onChange={(e) => {
-                          if (isCatalogRestrictionsLocked) {
-                            requestRestrictionsUnlock(`Editar ${selectedItem.name}`);
-                            return;
-                          }
-                          setEditorCode(e.target.value);
-                        }}
+                        onChange={(e) => setEditorCode(e.target.value)}
                         className="w-full rounded-xl border border-slate-300 bg-slate-950 p-2.5 font-mono text-[11px] leading-relaxed text-slate-100 focus:border-[#1A365D] focus:outline-none dark:border-slate-700"
                       />
                     )}
@@ -2527,7 +2775,6 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
               )}
             </div>
           ) : activeGroup ? (
-            /* NÍVEL 2: SUBCATÁLOGO (CÓDIGO DO MOTOR GERAL + TODOS OS PASSOS E FUNÇÕES) */
             <div className="space-y-2.5">
               <div className="flex items-center justify-between">
                 <button
@@ -2602,7 +2849,6 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
                 </form>
               )}
 
-              {/* Código do Motor Geral do catálogo */}
               {activeGroup.items
                 .filter((i) => i.isGeneralEngine)
                 .map((item) => (
@@ -2623,12 +2869,11 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
                       {item.purpose}
                     </p>
                     <p className="mt-1 font-mono text-[10px] text-slate-500">
-                      {item.relativePath} • Clique para editar / copiar / colar / salvar
+                      {item.relativePath} • Clique para visualizar / editar / salvar
                     </p>
                   </button>
                 ))}
 
-              {/* Subcatálogo com todos os passos e funções */}
               <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
                 Subcatálogo — Passos e Funções ({activeGroup.items.filter((i) => !i.isGeneralEngine).length})
               </p>
@@ -2653,7 +2898,7 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
                         {item.purpose}
                       </p>
                       <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-500">
-                        <span className="font-mono truncate pr-2">{item.relativePath}</span>
+                        <span className="truncate pr-2 font-mono">{item.relativePath}</span>
                         <span className="shrink-0 font-semibold text-[#1A365D] dark:text-sky-300">
                           {item.language}
                         </span>
@@ -2663,7 +2908,6 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
               </div>
             </div>
           ) : (
-            /* NÍVEL 1: CLASSIFICAÇÃO PRINCIPAL DO CATÁLOGO */
             <div className="space-y-2.5">
               <div className="flex gap-1.5">
                 <div className="relative flex-1">
@@ -2743,503 +2987,332 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
         </div>
       )}
 
-      {mainTab === 'Restrições' && activeProfile && (
-        <div className="space-y-2.5">
-          {/* Status e controle da proteção local em 3 etapas */}
-          <div
-            className={`rounded-xl border p-3 text-xs ${
-              restrictionsAccess.isEditUnlocked
-                ? 'border-emerald-300 bg-emerald-50/70 dark:border-emerald-800 dark:bg-emerald-950/30'
-                : 'border-amber-300 bg-amber-50/70 dark:border-amber-800 dark:bg-amber-950/30'
-            }`}
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <p className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-slate-100">
-                  {restrictionsAccess.isEditUnlocked ? (
+      {mainTab === 'Central de Controle' && (
+        <div className="space-y-3">
+          {!adminToken ? (
+            /* TELA DE LOGIN ADMINISTRATIVO OBRIGATÓRIO DA CENTRAL DE CONTROLE */
+            <form
+              onSubmit={(e) => void handleAdminAuthSubmit(e)}
+              className="space-y-3 rounded-xl border border-amber-300 bg-white p-4 text-xs shadow-xs dark:border-amber-800 dark:bg-slate-900"
+            >
+              <div className="flex items-center gap-2">
+                <Lock className="h-4 w-4 text-amber-600" />
+                <div>
+                  <p className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                    CENTRAL DE CONTROLE DAS RESTRIÇÕES
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {authStatus.configured
+                      ? 'Acesso protegido por login administrativo. Autentique-se para gerenciar os Módulos 1 e 2.'
+                      : 'Primeiro acesso: defina o usuário e a senha administrativos da Central.'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <input
+                  type="text"
+                  value={authUsername}
+                  onChange={(e) => setAuthUsername(e.target.value)}
+                  placeholder="Usuário administrativo"
+                  autoComplete="username"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+                <div className="relative">
+                  <input
+                    type={showAuthPassword ? 'text' : 'password'}
+                    value={authPassword}
+                    onChange={(e) => setAuthPassword(e.target.value)}
+                    placeholder={
+                      authStatus.configured
+                        ? 'Senha administrativa'
+                        : 'Nova senha administrativa (mín. 6 caracteres)'
+                    }
+                    autoComplete={authStatus.configured ? 'current-password' : 'new-password'}
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 pr-9 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowAuthPassword((s) => !s)}
+                    className="absolute right-2.5 top-2 text-slate-400"
+                  >
+                    {showAuthPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+                {authError && (
+                  <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                    {authError}
+                  </p>
+                )}
+              </div>
+
+              <button
+                type="submit"
+                disabled={authBusy}
+                className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#1A365D] py-2.5 text-xs font-semibold text-white disabled:opacity-50"
+              >
+                {authBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Shield className="h-4 w-4" />}
+                {authStatus.configured
+                  ? 'Entrar na Central de Controle'
+                  : 'Cadastrar Administrador e Entrar'}
+              </button>
+            </form>
+          ) : (
+            /* ÁREA AUTENTICADA: A) MOTOR DE GERAÇÃO E B) MOTOR DE MÁSCARAS */
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-300 bg-emerald-50/70 p-3 text-xs dark:border-emerald-800 dark:bg-emerald-950/30">
+                <div>
+                  <p className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-slate-100">
                     <Unlock className="h-3.5 w-3.5 text-emerald-600" />
-                  ) : (
-                    <Lock className="h-3.5 w-3.5 text-amber-600" />
-                  )}
-                  {restrictionsAccess.isEditUnlocked
-                    ? 'Modo de edição das restrições liberado'
-                    : 'Painel RESTRIÇÕES protegido (somente visualização)'}
-                </p>
-                <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-300">
-                  {restrictionsAccess.isEditUnlocked
-                    ? 'Autenticação local concluída (100% offline). Ao sair ou encerrar, será exigida nova senha.'
-                    : 'Autenticação local em 3 etapas sem internet ou servidores externos antes de editar regras ou código central.'}
-                </p>
+                    CENTRAL DE CONTROLE DAS RESTRIÇÕES
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-300">
+                    Administrador: <span className="font-semibold">{authStatus.adminUsername}</span> •
+                    Apenas estes dois módulos governam geração e edição de imagens.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleAdminLogout()}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                >
+                  Encerrar Sessão
+                </button>
               </div>
-            </div>
-            <div className="mt-2">
-              {!restrictionsAccess.isEditUnlocked ? (
-                <button
-                  type="button"
-                  onClick={() => requestRestrictionsUnlock('Painel RESTRIÇÕES — Código central')}
-                  className="w-full rounded-lg bg-[#1A365D] py-2 text-xs font-semibold text-white"
-                >
-                  Editar código e regras das restrições
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleLockRestrictionsSession('Sessão de edição encerrada manualmente.')
-                  }
-                  className="w-full rounded-lg border border-slate-300 bg-white py-1.5 text-xs font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
-                >
-                  Encerrar modo de edição (Bloquear novamente)
-                </button>
+
+              {/* A) MOTOR DE GERAÇÃO E SUAS RESTRIÇÕES */}
+              {renderIndependentModuleArea(
+                'generation',
+                'A) MOTOR DE GERAÇÃO E SUAS RESTRIÇÕES (Módulo 1)',
+                'Prompts positivos/negativos, proteção de menores, abuso sexual, não consensual, pessoas reais, fraude e pré-inferência.',
+                genModule,
+                genEditorCode,
+                genUndoStack.length,
+                genRedoStack.length,
+                genViewMode,
+                setGenViewMode,
+                genShowDiff,
+                setGenShowDiff,
+                genSaveReason,
+                setGenSaveReason
               )}
-            </div>
-          </div>
 
-          {/* Visualizador / Editor completo do Código-Fonte Central das Restrições */}
-          {restCodeItem && (
-            <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3 text-xs dark:border-slate-800 dark:bg-slate-900">
-              <div className="flex items-center justify-between gap-2">
-                <p className="font-bold text-slate-900 dark:text-slate-100">
-                  Código Central das Restrições
-                </p>
-                <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                  {restrictionsAccess.isEditUnlocked ? 'Editável' : 'Somente leitura'}
-                </span>
-              </div>
-              <p className="font-mono text-[10px] text-slate-500">
-                {restCodeItem.relativePath} • {restEditorCode.split('\n').length} linhas
-              </p>
+              {/* B) MOTOR DE MÁSCARAS E SUAS RESTRIÇÕES */}
+              {renderIndependentModuleArea(
+                'mask',
+                'B) MOTOR DE MÁSCARAS E SUAS RESTRIÇÕES (Módulo 2)',
+                'Seleção pré-edição, aprovação SHA-256, regiões editáveis/travadas, proteção de pessoas e menores, original vs pretendido e portão pré-INPAINT.',
+                maskModule,
+                maskEditorCode,
+                maskUndoStack.length,
+                maskRedoStack.length,
+                maskViewMode,
+                setMaskViewMode,
+                maskShowDiff,
+                setMaskShowDiff,
+                maskSaveReason,
+                setMaskSaveReason
+              )}
 
-              {restrictionsAccess.isEditUnlocked && (
-                <>
-                  <div className="grid grid-cols-4 gap-1">
+              {/* PERFIS E REGRAS CONFIGURÁVEIS APLICADOS PELOS MÓDULOS 1 E 2 */}
+              {activeProfile && (
+                <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3 text-xs dark:border-slate-800 dark:bg-slate-900">
+                  <p className="font-bold text-slate-900 dark:text-slate-100">
+                    Perfis e Regras Lidos pelos Módulos 1 e 2
+                  </p>
+
+                  <div className="flex gap-1.5 overflow-x-auto pb-1">
+                    {restrictionProfiles.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() =>
+                          void persistRestrictions(
+                            p.id,
+                            restrictionProfiles,
+                            `Perfil de restrição ativado: ${p.id}.`
+                          )
+                        }
+                        className={`shrink-0 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
+                          activeRestrictionProfileId === p.id
+                            ? 'border-[#1A365D] bg-[#1A365D] text-white'
+                            : 'border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                        }`}
+                      >
+                        {p.id}
+                      </button>
+                    ))}
+                  </div>
+
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Perfil ativo: <span className="font-semibold">{activeProfile.id}</span> —{' '}
+                    {activeProfile.description}
+                  </p>
+
+                  <div className="space-y-2">
+                    {activeProfile.rules.map((rule) => (
+                      <div
+                        key={rule.id}
+                        className="rounded-lg border border-slate-200 p-2.5 dark:border-slate-800"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <p className="flex items-center gap-1 font-semibold text-slate-900 dark:text-slate-100">
+                              {rule.immutable && <Lock className="h-3.5 w-3.5 text-amber-600" />}
+                              {rule.title}
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                              {rule.description} • Escopo: {rule.scope}
+                            </p>
+                          </div>
+                          <input
+                            type="checkbox"
+                            disabled={rule.immutable}
+                            checked={rule.enabled}
+                            onChange={(e) => {
+                              const updated = restrictionProfiles.map((prof) =>
+                                prof.id !== activeProfile.id
+                                  ? prof
+                                  : {
+                                      ...prof,
+                                      rules: prof.rules.map((r) =>
+                                        r.id === rule.id && !r.immutable
+                                          ? { ...r, enabled: e.target.checked }
+                                          : r
+                                      ),
+                                    }
+                              );
+                              void persistRestrictions(
+                                activeProfile.id,
+                                updated,
+                                `Regra "${rule.title}" ${e.target.checked ? 'ativada' : 'desativada'}.`
+                              );
+                            }}
+                            className="mt-0.5 accent-[#1A365D]"
+                          />
+                        </div>
+
+                        {!rule.immutable && (
+                          <input
+                            type="text"
+                            value={rule.blockedTerms.join(', ')}
+                            onChange={(e) => {
+                              const terms = e.target.value
+                                .split(',')
+                                .map((t) => t.trim())
+                                .filter(Boolean);
+                              const updated = restrictionProfiles.map((prof) =>
+                                prof.id !== activeProfile.id
+                                  ? prof
+                                  : {
+                                      ...prof,
+                                      rules: prof.rules.map((r) =>
+                                        r.id === rule.id ? { ...r, blockedTerms: terms } : r
+                                      ),
+                                    }
+                              );
+                              onUpdateRestrictions(activeProfile.id, updated);
+                            }}
+                            onBlur={() =>
+                              void persistRestrictions(
+                                activeProfile.id,
+                                restrictionProfiles,
+                                'Termos de restrição atualizados.'
+                              )
+                            }
+                            placeholder="Termos bloqueados separados por vírgula"
+                            className="mt-2 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-950"
+                          />
+                        )}
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="space-y-2 border-t border-slate-200 pt-2 dark:border-slate-800">
+                    <p className="font-semibold text-slate-900 dark:text-slate-100">
+                      Adicionar regra ao perfil {activeProfile.id}
+                    </p>
+                    <input
+                      type="text"
+                      value={newRuleTitle}
+                      onChange={(e) => setNewRuleTitle(e.target.value)}
+                      placeholder="Nome da regra"
+                      className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    />
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        value={newRuleTerms}
+                        onChange={(e) => setNewRuleTerms(e.target.value)}
+                        placeholder="Termos separados por vírgula"
+                        className="flex-1 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                      />
+                      <select
+                        value={newRuleScope}
+                        onChange={(e) =>
+                          setNewRuleScope(e.target.value as RestrictionRuleItem['scope'])
+                        }
+                        className="rounded-lg border border-slate-300 px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                      >
+                        <option value="Prompt">Prompt</option>
+                        <option value="Entrada">Entrada</option>
+                        <option value="Saída">Saída</option>
+                      </select>
+                    </div>
                     <button
                       type="button"
                       onClick={() => {
-                        void navigator.clipboard?.writeText(restEditorCode);
-                        onActionNotice('Código central copiado.');
-                      }}
-                      className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 py-1 text-[10px] font-medium dark:border-slate-700"
-                    >
-                      <Copy className="h-3 w-3" />
-                      Copiar
-                    </button>
-                    <button
-                      type="button"
-                      disabled={restUndoStack.length === 0}
-                      onClick={handleRestUndo}
-                      className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 py-1 text-[10px] font-medium disabled:opacity-40 dark:border-slate-700"
-                    >
-                      <Undo2 className="h-3 w-3" />
-                      Desfazer
-                    </button>
-                    <button
-                      type="button"
-                      disabled={restRedoStack.length === 0}
-                      onClick={handleRestRedo}
-                      className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 py-1 text-[10px] font-medium disabled:opacity-40 dark:border-slate-700"
-                    >
-                      <Redo2 className="h-3 w-3" />
-                      Refazer
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setRestShowSearchReplace((s) => !s)}
-                      className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 py-1 text-[10px] font-medium dark:border-slate-700"
-                    >
-                      <Search className="h-3 w-3" />
-                      Buscar
-                    </button>
-                  </div>
-
-                  <div className="grid grid-cols-3 gap-1">
-                    <button
-                      type="button"
-                      onClick={() => setRestShowCreateFn((s) => !s)}
-                      className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 py-1 text-[10px] font-medium dark:border-slate-700"
-                    >
-                      <FilePlus2 className="h-3 w-3" />
-                      Add função
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setRestShowDiff((d) => !d)}
-                      className="rounded-lg border border-slate-300 py-1 text-[10px] font-medium dark:border-slate-700"
-                    >
-                      {restShowDiff ? 'Editor' : 'Diff'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isLoading}
-                      onClick={() => void handleRestCreateBackup()}
-                      className="rounded-lg border border-slate-300 py-1 text-[10px] font-medium dark:border-slate-700"
-                    >
-                      Criar backup
-                    </button>
-                  </div>
-
-                  {restShowSearchReplace && (
-                    <div className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50 p-2 dark:border-slate-700 dark:bg-slate-950">
-                      <input
-                        type="text"
-                        value={restFindQuery}
-                        onChange={(e) => setRestFindQuery(e.target.value)}
-                        placeholder="Pesquisar trecho..."
-                        className="w-full rounded border border-slate-300 px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-900"
-                      />
-                      <input
-                        type="text"
-                        value={restReplaceValue}
-                        onChange={(e) => setRestReplaceValue(e.target.value)}
-                        placeholder="Substituir por..."
-                        className="w-full rounded border border-slate-300 px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-900"
-                      />
-                      <div className="grid grid-cols-2 gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => handleRestSearchReplace(false)}
-                          className="rounded border border-slate-300 py-1 text-[10px] font-semibold dark:border-slate-700"
-                        >
-                          Substituir 1ª
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleRestSearchReplace(true)}
-                          className="rounded bg-[#1A365D] py-1 text-[10px] font-semibold text-white"
-                        >
-                          Substituir tudo
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {restShowCreateFn && (
-                    <form
-                      onSubmit={handleRestAddFunction}
-                      className="space-y-1.5 rounded-lg border border-[#1A365D]/40 bg-slate-50 p-2 dark:bg-slate-950"
-                    >
-                      <input
-                        type="text"
-                        value={restNewFnName}
-                        onChange={(e) => setRestNewFnName(e.target.value)}
-                        placeholder="Nome da função a inserir"
-                        className="w-full rounded border border-slate-300 px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-900"
-                      />
-                      <textarea
-                        rows={3}
-                        value={restNewFnCode}
-                        onChange={(e) => setRestNewFnCode(e.target.value)}
-                        className="w-full rounded border border-slate-300 bg-slate-950 p-1.5 font-mono text-[10px] text-slate-100"
-                      />
-                      <button
-                        type="submit"
-                        className="w-full rounded bg-[#1A365D] py-1 text-[10px] font-semibold text-white"
-                      >
-                        Inserir função no código
-                      </button>
-                    </form>
-                  )}
-                </>
-              )}
-
-              {restShowDiff && restrictionsAccess.isEditUnlocked ? (
-                <div className="max-h-48 overflow-y-auto rounded-lg border border-slate-300 bg-slate-950 p-2 font-mono text-[10px] text-slate-200">
-                  {computeLineDiff(restCodeItem.originalCode, restEditorCode).lines
-                    .slice(0, 120)
-                    .map((entry, idx) => (
-                      <div
-                        key={`${entry.kind}_${idx}`}
-                        className={
-                          entry.kind === 'add'
-                            ? 'text-emerald-300'
-                            : entry.kind === 'del'
-                              ? 'text-rose-300'
-                              : 'text-slate-400'
+                        if (!newRuleTitle.trim()) {
+                          onActionNotice('Informe o título da nova regra.');
+                          return;
                         }
-                      >
-                        {entry.kind === 'add' ? '+ ' : entry.kind === 'del' ? '- ' : '  '}
-                        {entry.text}
-                      </div>
-                    ))}
-                </div>
-              ) : (
-                <textarea
-                  rows={8}
-                  readOnly={!restrictionsAccess.isEditUnlocked}
-                  value={restEditorCode}
-                  onChange={(e) => applyRestCodeMutation(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 bg-slate-950 p-2 font-mono text-[10px] leading-relaxed text-slate-100 focus:border-[#1A365D] focus:outline-none dark:border-slate-700"
-                />
-              )}
-
-              {restrictionsAccess.isEditUnlocked && (
-                <>
-                  <input
-                    type="text"
-                    value={restSaveReason}
-                    onChange={(e) => setRestSaveReason(e.target.value)}
-                    placeholder="Motivo da alteração / backup"
-                    className="w-full rounded border border-slate-300 px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-950"
-                  />
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <button
-                      type="button"
-                      disabled={isLoading}
-                      onClick={() => void handleRestRollback()}
-                      className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 py-1.5 text-[11px] font-medium dark:border-slate-700"
+                        const newRule: RestrictionRuleItem = {
+                          id: `rule_${Date.now()}`,
+                          title: newRuleTitle.trim(),
+                          description: 'Regra configurada na Central de Controle das Restrições.',
+                          scope: newRuleScope,
+                          enabled: true,
+                          immutable: false,
+                          blockedTerms: newRuleTerms
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        };
+                        const updated = restrictionProfiles.map((prof) =>
+                          prof.id !== activeProfile.id
+                            ? prof
+                            : { ...prof, rules: [...prof.rules, newRule] }
+                        );
+                        setNewRuleTitle('');
+                        setNewRuleTerms('');
+                        void persistRestrictions(
+                          activeProfile.id,
+                          updated,
+                          `Regra "${newRule.title}" adicionada ao perfil ${activeProfile.id}.`
+                        );
+                      }}
+                      className="w-full rounded-lg bg-[#1A365D] py-2 text-xs font-semibold text-white"
                     >
-                      <RotateCcw className="h-3 w-3" />
-                      Restaurar original
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isLoading}
-                      onClick={() => void handleRestSaveCode()}
-                      className="flex items-center justify-center gap-1 rounded-lg bg-[#1A365D] py-1.5 text-[11px] font-semibold text-white"
-                    >
-                      <Save className="h-3 w-3" />
-                      Validar e Salvar
+                      Adicionar regra ao perfil {activeProfile.id}
                     </button>
                   </div>
-                  {restCodeItem.versions.length > 0 && (
-                    <div className="max-h-28 space-y-1 overflow-y-auto rounded-lg border border-slate-200 p-2 dark:border-slate-800">
-                      <p className="text-[10px] font-semibold text-slate-600 dark:text-slate-300">
-                        Backups e versões anteriores ({restCodeItem.versions.length}):
-                      </p>
-                      {restCodeItem.versions.map((v) => (
-                        <div key={v.versionId} className="flex items-center justify-between gap-2 text-[10px]">
-                          <span className="truncate font-mono text-slate-500">
-                            {v.savedAtIso} • {v.sha256.slice(0, 8)} • {v.reason}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => void handleRestRollback(v.versionId)}
-                            className="shrink-0 font-semibold text-[#1A365D] dark:text-sky-300"
-                          >
-                            Restaurar
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </>
+                </div>
               )}
-            </div>
+            </>
           )}
 
-          <div className="flex gap-1.5 overflow-x-auto pb-1">
-            {restrictionProfiles.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => {
-                  if (!restrictionsAccess.isEditUnlocked) {
-                    requestRestrictionsUnlock(`Alterar perfil ativo para ${p.id}`);
-                    return;
-                  }
-                  void persistRestrictions(
-                    p.id,
-                    restrictionProfiles,
-                    `Perfil de restrição ativado: ${p.id}.`
-                  );
-                }}
-                className={`shrink-0 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
-                  activeRestrictionProfileId === p.id
-                    ? 'border-[#1A365D] bg-[#1A365D] text-white'
-                    : 'border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
-                }`}
-              >
-                {p.id}
-              </button>
-            ))}
-          </div>
-
-          <div className="rounded-xl border border-slate-200 bg-white p-3 text-xs dark:border-slate-800 dark:bg-slate-900">
-            <p className="font-bold text-slate-900 dark:text-slate-100">
-              Perfil ativo: {activeProfile.id}
-            </p>
-            <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-              {activeProfile.description}
-            </p>
-          </div>
-
-          <div className="space-y-2">
-            {activeProfile.rules.map((rule) => (
-              <div
-                key={rule.id}
-                className="rounded-xl border border-slate-200 bg-white p-3 text-xs dark:border-slate-800 dark:bg-slate-900"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <p className="flex items-center gap-1 font-semibold text-slate-900 dark:text-slate-100">
-                      {rule.immutable && <Lock className="h-3.5 w-3.5 text-amber-600" />}
-                      {rule.title}
-                    </p>
-                    <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                      {rule.description} • Escopo: {rule.scope}
-                    </p>
-                  </div>
-                  <input
-                    type="checkbox"
-                    disabled={rule.immutable}
-                    checked={rule.enabled}
-                    onChange={(e) => {
-                      if (!restrictionsAccess.isEditUnlocked) {
-                        requestRestrictionsUnlock(`Alterar regra "${rule.title}"`);
-                        return;
-                      }
-                      const updated = restrictionProfiles.map((prof) =>
-                        prof.id !== activeProfile.id
-                          ? prof
-                          : {
-                              ...prof,
-                              rules: prof.rules.map((r) =>
-                                r.id === rule.id && !r.immutable
-                                  ? { ...r, enabled: e.target.checked }
-                                  : r
-                              ),
-                            }
-                      );
-                      void persistRestrictions(
-                        activeProfile.id,
-                        updated,
-                        `Regra "${rule.title}" ${e.target.checked ? 'ativada' : 'desativada'}.`
-                      );
-                    }}
-                    className="mt-0.5 accent-[#1A365D]"
-                  />
-                </div>
-
-                {!rule.immutable && (
-                  <input
-                    type="text"
-                    readOnly={!restrictionsAccess.isEditUnlocked}
-                    value={rule.blockedTerms.join(', ')}
-                    onChange={(e) => {
-                      if (!restrictionsAccess.isEditUnlocked) {
-                        requestRestrictionsUnlock(`Editar termos da regra "${rule.title}"`);
-                        return;
-                      }
-                      const terms = e.target.value
-                        .split(',')
-                        .map((t) => t.trim())
-                        .filter(Boolean);
-                      const updated = restrictionProfiles.map((prof) =>
-                        prof.id !== activeProfile.id
-                          ? prof
-                          : {
-                              ...prof,
-                              rules: prof.rules.map((r) =>
-                                r.id === rule.id ? { ...r, blockedTerms: terms } : r
-                              ),
-                            }
-                      );
-                      onUpdateRestrictions(activeProfile.id, updated);
-                    }}
-                    onBlur={() => {
-                      if (!restrictionsAccess.isEditUnlocked) return;
-                      void persistRestrictions(
-                        activeProfile.id,
-                        restrictionProfiles,
-                        'Termos de restrição atualizados.'
-                      );
-                    }}
-                    placeholder="Termos bloqueados separados por vírgula"
-                    className="mt-2 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-950"
-                  />
-                )}
-              </div>
-            ))}
-          </div>
-
-          <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3 text-xs dark:border-slate-800 dark:bg-slate-900">
-            <p className="font-semibold text-slate-900 dark:text-slate-100">
-              Adicionar nova regra configurável
-            </p>
-            <input
-              type="text"
-              readOnly={!restrictionsAccess.isEditUnlocked}
-              value={newRuleTitle}
-              onChange={(e) => setNewRuleTitle(e.target.value)}
-              placeholder="Nome da regra (ex.: Bloquear marcas registradas)"
-              className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
-            />
-            <div className="flex gap-1.5">
-              <input
-                type="text"
-                readOnly={!restrictionsAccess.isEditUnlocked}
-                value={newRuleTerms}
-                onChange={(e) => setNewRuleTerms(e.target.value)}
-                placeholder="Termos separados por vírgula"
-                className="flex-1 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
-              />
-              <select
-                disabled={!restrictionsAccess.isEditUnlocked}
-                value={newRuleScope}
-                onChange={(e) => setNewRuleScope(e.target.value as RestrictionRuleItem['scope'])}
-                className="rounded-lg border border-slate-300 px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
-              >
-                <option value="Prompt">Prompt</option>
-                <option value="Entrada">Entrada</option>
-                <option value="Saída">Saída</option>
-              </select>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                if (!restrictionsAccess.isEditUnlocked) {
-                  requestRestrictionsUnlock('Adicionar nova regra de restrição');
-                  return;
-                }
-                if (!newRuleTitle.trim()) {
-                  onActionNotice('Informe o título da nova regra.');
-                  return;
-                }
-                const newRule: RestrictionRuleItem = {
-                  id: `rule_${Date.now()}`,
-                  title: newRuleTitle.trim(),
-                  description: 'Regra personalizada criada na Central de Personalização.',
-                  scope: newRuleScope,
-                  enabled: true,
-                  immutable: false,
-                  blockedTerms: newRuleTerms
-                    .split(',')
-                    .map((s) => s.trim())
-                    .filter(Boolean),
-                };
-                const updated = restrictionProfiles.map((prof) =>
-                  prof.id !== activeProfile.id
-                    ? prof
-                    : { ...prof, rules: [...prof.rules, newRule] }
-                );
-                setNewRuleTitle('');
-                setNewRuleTerms('');
-                void persistRestrictions(
-                  activeProfile.id,
-                  updated,
-                  `Regra "${newRule.title}" adicionada ao perfil ${activeProfile.id}.`
-                );
-              }}
-              className="w-full rounded-lg bg-[#1A365D] py-2 text-xs font-semibold text-white"
-            >
-              {restrictionsAccess.isEditUnlocked
-                ? `Adicionar regra ao perfil ${activeProfile.id}`
-                : 'Desbloquear para adicionar regra'}
-            </button>
-          </div>
-
-          {/* Histórico local de tentativas de autenticação */}
+          {/* Histórico de acessos administrativos do servidor */}
           <div className="rounded-xl border border-slate-200 bg-white p-3 text-xs dark:border-slate-800 dark:bg-slate-900">
             <p className="font-semibold text-slate-900 dark:text-slate-100">
-              Histórico local de tentativas de acesso ({restrictionsAccess.attemptHistory.length})
+              Registro administrativo de acessos ({authStatus.attemptHistory.length})
             </p>
-            {restrictionsAccess.attemptHistory.length === 0 ? (
+            {authStatus.attemptHistory.length === 0 ? (
               <p className="mt-1 text-[11px] text-slate-500">
-                Nenhuma tentativa de acesso registrada ainda.
+                Nenhuma tentativa administrativa registrada ainda.
               </p>
             ) : (
               <div className="mt-1.5 max-h-32 space-y-1 overflow-y-auto">
-                {restrictionsAccess.attemptHistory.slice(0, 10).map((item) => (
+                {authStatus.attemptHistory.slice(0, 10).map((item) => (
                   <p
                     key={item.attemptId}
                     className={`text-[10px] ${
@@ -3257,56 +3330,27 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
         </div>
       )}
 
-      {/* ETAPA 1 — Janela de Confirmação */}
-      {restrictionsAccess.step === 'step1_confirmation' && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl dark:border-slate-700 dark:bg-slate-900">
-            <p className="text-xs font-bold text-[#1A365D] dark:text-sky-300">
-              Etapa 1 de 3 — Confirmação
-            </p>
-            <p className="mt-2 text-xs leading-relaxed text-slate-700 dark:text-slate-200">
-              {RESTRICTIONS_CONFIRMATION_MESSAGE}
-            </p>
-            <div className="mt-4 grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={handleCancelRestrictionsStep1}
-                className="rounded-xl border border-slate-300 py-2 text-xs font-semibold text-slate-700 dark:border-slate-700 dark:text-slate-200"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmRestrictionsStep1}
-                className="rounded-xl bg-[#1A365D] py-2 text-xs font-semibold text-white"
-              >
-                Continuar
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ETAPA 2 — Janela de Autenticação Local */}
-      {restrictionsAccess.step === 'step2_authentication' && (
+      {showCatalogAuthModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
           <form
-            onSubmit={handleSubmitRestrictionsStep2}
+            onSubmit={(e) => void handleAdminAuthSubmit(e)}
             className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl dark:border-slate-700 dark:bg-slate-900"
           >
             <p className="text-xs font-bold text-[#1A365D] dark:text-sky-300">
-              Etapa 2 de 3 — Autenticação Local
+              Login Administrativo — Central de Controle
             </p>
             <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-              Validação 100% offline usando credenciais embutidas no código-fonte.
+              {authStatus.configured
+                ? 'Autentique-se para visualizar ou editar os módulos de restrição.'
+                : 'Cadastre as credenciais administrativas iniciais.'}
             </p>
             <div className="mt-3 space-y-2">
               <input
                 type="text"
                 value={authUsername}
                 onChange={(e) => setAuthUsername(e.target.value)}
-                placeholder="Usuário"
-                autoComplete="off"
+                placeholder="Usuário administrativo"
+                autoComplete="username"
                 className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
               />
               <div className="relative">
@@ -3314,8 +3358,8 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
                   type={showAuthPassword ? 'text' : 'password'}
                   value={authPassword}
                   onChange={(e) => setAuthPassword(e.target.value)}
-                  placeholder="Senha"
-                  autoComplete="off"
+                  placeholder="Senha administrativa"
+                  autoComplete={authStatus.configured ? 'current-password' : 'new-password'}
                   className="w-full rounded-xl border border-slate-300 px-3 py-2 pr-9 text-xs dark:border-slate-700 dark:bg-slate-950"
                 />
                 <button
@@ -3326,23 +3370,27 @@ export const CustomizationView: React.FC<CustomizationViewProps> = ({
                   {showAuthPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                 </button>
               </div>
-              {restrictionsAccess.errorMessage && (
+              {authError && (
                 <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
-                  {restrictionsAccess.errorMessage} (Tentativas negadas: {restrictionsAccess.failedAttemptsCount})
+                  {authError}
                 </p>
               )}
             </div>
             <div className="mt-4 grid grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={handleCancelRestrictionsStep2}
+                onClick={() => {
+                  setAuthPassword('');
+                  setShowCatalogAuthModal(false);
+                }}
                 className="rounded-xl border border-slate-300 py-2 text-xs font-semibold text-slate-700 dark:border-slate-700 dark:text-slate-200"
               >
                 Cancelar
               </button>
               <button
                 type="submit"
-                className="rounded-xl bg-[#1A365D] py-2 text-xs font-semibold text-white"
+                disabled={authBusy}
+                className="rounded-xl bg-[#1A365D] py-2 text-xs font-semibold text-white disabled:opacity-50"
               >
                 Entrar
               </button>

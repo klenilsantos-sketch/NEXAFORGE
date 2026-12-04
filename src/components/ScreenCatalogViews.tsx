@@ -47,6 +47,7 @@ import {
   rotateDataUrl90,
 } from './imageProcessingWeb';
 import {
+  evaluateMaskStageExclusive,
   fetchLocalInferenceStatus,
   LocalInferenceStatus,
   runLocalAiImageGeneration,
@@ -77,6 +78,7 @@ interface HomeViewProps extends CommonViewProps {
   importedImage: ImportedEditorImage | null;
   lastBackupId?: string | null;
   onCreateProject: (name: string) => void;
+  onOpenRestrictionsControl?: () => void;
 }
 
 export const HomeView: React.FC<HomeViewProps> = ({
@@ -85,6 +87,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   importedImage,
   lastBackupId,
   onCreateProject,
+  onOpenRestrictionsControl,
   onNavigate,
   onActionNotice,
 }) => {
@@ -209,9 +212,16 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
         <ToolRowButton
           icon={<Layers className="h-4 w-4" />}
-          label="Central de Personalização (Catálogo, Códigos & Restrições)"
+          label="Central de Personalização (Catálogo e Códigos)"
           onClick={() => onNavigate('customization')}
         />
+        {onOpenRestrictionsControl && (
+          <ToolRowButton
+            icon={<Lock className="h-4 w-4" />}
+            label="Central de Controle das Restrições (Módulos 1 e 2)"
+            onClick={onOpenRestrictionsControl}
+          />
+        )}
         <ToolRowButton
           icon={<History className="h-4 w-4" />}
           label="Histórico de gerações"
@@ -636,6 +646,10 @@ interface SelectionViewProps extends CommonViewProps {
   regions: DetectedRegionBox[];
   paintedMaskDataUrl: string | null;
   isSelectionApproved: boolean;
+  positivePrompt?: string;
+  negativePrompt?: string;
+  restrictionProfile?: RestrictionProfileConfig;
+  expectedImageFingerprint?: string;
   extraPanelFlag?: boolean;
   onRegionsChange: (regions: DetectedRegionBox[]) => void;
   onPaintedMaskChange: (maskDataUrl: string | null) => void;
@@ -647,6 +661,10 @@ export const SelectionView: React.FC<SelectionViewProps> = ({
   regions,
   paintedMaskDataUrl,
   isSelectionApproved,
+  positivePrompt = '',
+  negativePrompt = '',
+  restrictionProfile,
+  expectedImageFingerprint,
   extraPanelFlag,
   onRegionsChange,
   onPaintedMaskChange,
@@ -780,7 +798,11 @@ export const SelectionView: React.FC<SelectionViewProps> = ({
     setIsAnalyzing(true);
     onActionNotice(null);
     try {
-      const res = await runLocalIa1Segmentation(importedImage.dataUrl, focusHint);
+      const res = await runLocalIa1Segmentation(importedImage.dataUrl, focusHint, {
+        positivePrompt,
+        negativePrompt,
+        restrictionProfile: restrictionProfile ?? null,
+      });
       if (res.regions.length === 0) {
         reportWebExecutionMismatch({
           title: 'IA 1 não retornou regiões segmentadas',
@@ -816,7 +838,26 @@ export const SelectionView: React.FC<SelectionViewProps> = ({
     }
   };
 
-  const toggleRegionTarget = (regionId: string) => {
+  const toggleRegionTarget = async (regionId: string) => {
+    const targetReg = regions.find((r) => r.regionId === regionId);
+    if (targetReg?.isLocked && !targetReg.isTarget) {
+      const gate = await evaluateMaskStageExclusive({
+        stage: 'MANUAL_EDIT',
+        mode: 'INPAINT',
+        hasSourceImage: Boolean(importedImage),
+        regions,
+        hasPaintedMask: Boolean(paintedMaskDataUrl),
+        manualOperation: 'brush_add',
+        manualRegionId: regionId,
+        positivePrompt,
+        negativePrompt,
+        restrictionProfile: restrictionProfile ?? null,
+      });
+      if (!gate.allowed) {
+        onActionNotice(gate.blockingReason || 'Região protegida pelo Motor de Máscaras (Módulo 2).');
+        return;
+      }
+    }
     onRegionsChange(
       regions.map((r) =>
         r.regionId === regionId
@@ -836,9 +877,25 @@ export const SelectionView: React.FC<SelectionViewProps> = ({
     );
   };
 
-  const applyToolToRegion = (regionId: string) => {
+  const applyToolToRegion = async (regionId: string) => {
     setSelectedId(regionId);
     if (tool === 'Editar (+)') {
+      const gate = await evaluateMaskStageExclusive({
+        stage: 'MANUAL_EDIT',
+        mode: 'INPAINT',
+        hasSourceImage: Boolean(importedImage),
+        regions,
+        hasPaintedMask: Boolean(paintedMaskDataUrl),
+        manualOperation: 'brush_add',
+        manualRegionId: regionId,
+        positivePrompt,
+        negativePrompt,
+        restrictionProfile: restrictionProfile ?? null,
+      });
+      if (!gate.allowed) {
+        onActionNotice(gate.blockingReason || 'Edição bloqueada pelo Motor de Máscaras (Módulo 2).');
+        return;
+      }
       onRegionsChange(
         regions.map((r) => (r.regionId === regionId ? { ...r, isTarget: true, isLocked: false } : r))
       );
@@ -917,7 +974,7 @@ export const SelectionView: React.FC<SelectionViewProps> = ({
                 regions.map((reg) => (
                   <div
                     key={reg.regionId}
-                    onClick={() => applyToolToRegion(reg.regionId)}
+                    onClick={() => void applyToolToRegion(reg.regionId)}
                     style={{
                       left: `${Math.max(0, Math.min(95, reg.bbox.x))}%`,
                       top: `${Math.max(0, Math.min(95, reg.bbox.y))}%`,
@@ -1028,7 +1085,7 @@ export const SelectionView: React.FC<SelectionViewProps> = ({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        toggleRegionTarget(reg.regionId);
+                        void toggleRegionTarget(reg.regionId);
                       }}
                       className={`rounded px-2 py-0.5 text-[10px] font-medium ${
                         reg.isTarget
@@ -1180,9 +1237,28 @@ export const SelectionView: React.FC<SelectionViewProps> = ({
             <button
               type="button"
               onClick={() => {
-                setShowApprovalConfirm(false);
-                onApproveSelection();
-                onNavigate('generation');
+                void (async () => {
+                  const gate = await evaluateMaskStageExclusive({
+                    stage: 'APPROVAL_GATE',
+                    mode: 'INPAINT',
+                    hasSourceImage: Boolean(importedImage),
+                    regions,
+                    hasPaintedMask: Boolean(paintedMaskDataUrl),
+                    positivePrompt,
+                    negativePrompt,
+                    expectedImageFingerprint,
+                    restrictionProfile: restrictionProfile ?? null,
+                  });
+                  if (!gate.allowed) {
+                    onActionNotice(
+                      gate.blockingReason || 'Aprovação negada pelo Motor de Máscaras (Módulo 2).'
+                    );
+                    return;
+                  }
+                  setShowApprovalConfirm(false);
+                  onApproveSelection();
+                  onNavigate('generation');
+                })();
               }}
               className="rounded-lg bg-[#1A365D] py-2 text-xs font-semibold text-white"
             >
@@ -1200,6 +1276,10 @@ interface RefinementViewProps extends CommonViewProps {
   regions: DetectedRegionBox[];
   paintedMaskDataUrl: string | null;
   refinementReport: RefinementSummaryReport | null;
+  positivePrompt?: string;
+  negativePrompt?: string;
+  restrictionProfile?: RestrictionProfileConfig;
+  expectedImageFingerprint?: string;
   onRefinementComplete: (report: RefinementSummaryReport) => void;
   onRejectRefinement?: () => void;
   onApproveAndContinue: () => void;
@@ -1210,6 +1290,10 @@ export const RefinementView: React.FC<RefinementViewProps> = ({
   regions,
   paintedMaskDataUrl,
   refinementReport,
+  positivePrompt = '',
+  negativePrompt = '',
+  restrictionProfile,
+  expectedImageFingerprint,
   onRefinementComplete,
   onRejectRefinement,
   onApproveAndContinue,
@@ -1241,7 +1325,12 @@ export const RefinementView: React.FC<RefinementViewProps> = ({
         featherPx,
         notes,
         paintedMaskDataUrl,
-        { closeHoles }
+        {
+          closeHoles,
+          positivePrompt,
+          negativePrompt,
+          restrictionProfile: restrictionProfile ?? null,
+        }
       );
       onRefinementComplete(report);
       onActionNotice(`IA 2 Local (${report.modelUsed}) refinou as máscaras sem chamar gerador.`);
@@ -1422,9 +1511,30 @@ export const RefinementView: React.FC<RefinementViewProps> = ({
             <button
               type="button"
               onClick={() => {
-                setShowApprovalConfirm(false);
-                onApproveAndContinue();
-                onNavigate('generation');
+                void (async () => {
+                  const gate = await evaluateMaskStageExclusive({
+                    stage: 'APPROVAL_GATE',
+                    mode: 'INPAINT',
+                    hasSourceImage: Boolean(importedImage),
+                    regions,
+                    hasPaintedMask: Boolean(paintedMaskDataUrl),
+                    hasRefinedMask: Boolean(refinementReport?.refinedMaskDataUrl),
+                    positivePrompt,
+                    negativePrompt,
+                    notes,
+                    expectedImageFingerprint,
+                    restrictionProfile: restrictionProfile ?? null,
+                  });
+                  if (!gate.allowed) {
+                    onActionNotice(
+                      gate.blockingReason || 'Aprovação negada pelo Motor de Máscaras (Módulo 2).'
+                    );
+                    return;
+                  }
+                  setShowApprovalConfirm(false);
+                  onApproveAndContinue();
+                  onNavigate('generation');
+                })();
               }}
               className="rounded-lg bg-[#1A365D] py-2 text-xs font-semibold text-white"
             >
@@ -1529,45 +1639,9 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
         selectionApprovalMeta.imageFingerprint === expectedImageFingerprint)
   );
 
+  // Toda restrição e bloqueio de geração/edição acontece EXCLUSIVAMENTE
+  // no Módulo 1 (Motor de Geração) e no Módulo 2 (Motor de Máscaras) dentro do pipeline.
   const handleRunFirstAi = async () => {
-    if (mode !== 'TXT2IMG' && !importedImage) {
-      onActionNotice('Importe uma imagem no Editor primeiro ou selecione o modo TXT2IMG.');
-      return;
-    }
-    if (!positivePrompt.trim()) {
-      onActionNotice('Digite o prompt positivo descrevendo o resultado desejado.');
-      return;
-    }
-    if (mode === 'INPAINT' && !hasEditableTarget) {
-      const msg =
-        'Modo INPAINT requer máscara editável: pinte a área ou desbloqueie ao menos uma região na tela Seleção (IA 1).';
-      setErrorBanner(msg);
-      reportWebDiagnosticError({
-        title: 'INPAINT bloqueado sem máscara',
-        whereHappened: 'ScreenCatalogViews.tsx -> GenerationView.handleRunFirstAi',
-        moment: 'Pré-validação de entrada antes de chamar a 1ª IA',
-        whatCaused: msg,
-        triggeringCall: 'GenerationView.handleRunFirstAi(mode=INPAINT, mask=ausente)',
-        severity: 'Bloqueio por Regra / Validação',
-      });
-      return;
-    }
-    if ((mode === 'INPAINT' || (mode === 'IMG2IMG' && hasAnySelection)) && !isApprovalValid) {
-      const msg =
-        'Aprovação manual segura pendente ou invalidada após alteração da imagem. Revise e aprove as máscaras na tela Seleção/Refinamento antes de gerar.';
-      reportWebDiagnosticError({
-        title: 'Aprovação segura pendente',
-        whereHappened: 'ScreenCatalogViews.tsx -> GenerationView.handleRunFirstAi',
-        moment: `Portão de aprovação antes da inferência ${mode}`,
-        whatCaused: msg,
-        triggeringCall: `GenerationView.handleRunFirstAi(isApprovalValid=false, mode=${mode})`,
-        severity: 'Bloqueio por Regra / Validação',
-      });
-      setErrorBanner(msg);
-      onActionNotice(msg);
-      return;
-    }
-
     setIsGenerating(true);
     setErrorBanner(null);
     setProgressFraction(0.1);
@@ -1582,6 +1656,9 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
           sourceDataUrl: mode === 'TXT2IMG' ? undefined : importedImage?.dataUrl,
           paintedMaskDataUrl,
           refinedMaskDataUrl: refinementReport?.refinedMaskDataUrl,
+          isSelectionApproved,
+          selectionApprovalMeta,
+          expectedImageFingerprint,
           positivePrompt,
           negativePrompt,
           regions,
@@ -1675,6 +1752,9 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
           sourceDataUrl: importedImage?.dataUrl ?? pass1Url,
           paintedMaskDataUrl,
           refinedMaskDataUrl: refinementReport?.refinedMaskDataUrl,
+          isSelectionApproved,
+          selectionApprovalMeta,
+          expectedImageFingerprint,
           positivePrompt,
           negativePrompt,
           regions,

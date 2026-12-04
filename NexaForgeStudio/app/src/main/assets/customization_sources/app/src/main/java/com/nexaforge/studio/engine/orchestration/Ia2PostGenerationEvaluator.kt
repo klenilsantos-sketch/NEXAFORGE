@@ -171,7 +171,12 @@ class Ia2PostGenerationEvaluator(
         )
 
         val result: GenerationResult = try {
-            generateImageUseCase.execute(mapped.request, onProgress)
+            generateImageUseCase.execute(
+                input = mapped.request,
+                onProgress = onProgress,
+                isSecondAiPass = true,
+                contextNote = editContextNote
+            )
         } finally {
             generateImageUseCase.releaseGenerator()
         }

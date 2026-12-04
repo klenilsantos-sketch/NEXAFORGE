@@ -21,6 +21,8 @@ import com.nexaforge.studio.engine.generation.MnnModelStore
 import com.nexaforge.studio.engine.orchestration.AiPipelineCoordinator
 import com.nexaforge.studio.engine.orchestration.EngineResourceManager
 import com.nexaforge.studio.engine.orchestration.Ia2PostGenerationEvaluator
+import com.nexaforge.studio.engine.restrictions.GenerationRestrictionsEngine
+import com.nexaforge.studio.engine.restrictions.MaskRestrictionsEngine
 import com.nexaforge.studio.engine.segmentation.LocalEdgeMattingRefiner
 import com.nexaforge.studio.engine.segmentation.MlKitSegmentationEngine
 import com.nexaforge.studio.engine.segmentation.SegmentationRepository
@@ -47,9 +49,18 @@ class NexaForgeApp : Application() {
         )
     }
     val vehicleShowcaseRepository: VehicleShowcaseRepository by lazy { VehicleShowcaseRepository(this) }
+    val generationRestrictionsEngine: GenerationRestrictionsEngine by lazy {
+        GenerationRestrictionsEngine()
+    }
+    val maskRestrictionsEngine: MaskRestrictionsEngine by lazy {
+        MaskRestrictionsEngine()
+    }
     val engineResourceManager: EngineResourceManager by lazy { EngineResourceManager() }
     val aiPipelineCoordinator: AiPipelineCoordinator by lazy {
-        AiPipelineCoordinator(engineResourceManager)
+        AiPipelineCoordinator(
+            resourceManager = engineResourceManager,
+            maskRestrictionsEngine = maskRestrictionsEngine
+        )
     }
 
     val projectRepository: ProjectRepository by lazy {
@@ -79,7 +90,10 @@ class NexaForgeApp : Application() {
             segmentationEngine = segmentationEngine,
             projectRepository = projectRepository,
             maskRefinementEngine = maskRefinementEngine,
-            privateImageStorage = privateImageStorage
+            privateImageStorage = privateImageStorage,
+            maskRestrictionsEngine = maskRestrictionsEngine,
+            profileStateProvider = { motorCentral.getSnapshot().activeProfileState },
+            workspacePolicyProvider = { motorCentral.getWorkspaceRulesPolicy() }
         )
     }
 
@@ -109,14 +123,15 @@ class NexaForgeApp : Application() {
     }
 
     val generationRequestMapper: GenerationRequestMapper by lazy {
-        GenerationRequestMapper()
+        GenerationRequestMapper(maskRestrictionsEngine = maskRestrictionsEngine)
     }
 
     val imageGenerationEngine: ImageGenerationEngine by lazy {
         MnnGenerationAdapter(
             context = this,
             modelStore = mnnModelStore,
-            privateImageStorage = privateImageStorage
+            privateImageStorage = privateImageStorage,
+            maskRestrictionsEngine = maskRestrictionsEngine
         )
     }
 
@@ -128,7 +143,9 @@ class NexaForgeApp : Application() {
             modelStore = mnnModelStore,
             requestMapper = generationRequestMapper,
             segmentationRepository = segmentationRepository,
-            privateImageStorage = privateImageStorage
+            privateImageStorage = privateImageStorage,
+            generationRestrictionsEngine = generationRestrictionsEngine,
+            maskRestrictionsEngine = maskRestrictionsEngine
         )
     }
 

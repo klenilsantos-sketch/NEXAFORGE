@@ -63,6 +63,7 @@ fun HomeScreen(
     onOpenGeneration: () -> Unit,
     onOpenPromptStudio: () -> Unit,
     onOpenCustomization: () -> Unit,
+    onOpenRestrictionsControl: () -> Unit = {},
     onOpenBackups: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenHistory: () -> Unit,
@@ -200,6 +201,11 @@ fun HomeScreen(
                         icon = Icons.Outlined.Tune,
                         label = "Central de Personalização e Restrições",
                         onClick = onOpenCustomization
+                    )
+                    InternalToolButton(
+                        icon = Icons.Outlined.Tune,
+                        label = "Central de Controle das Restrições",
+                        onClick = onOpenRestrictionsControl
                     )
                     InternalToolButton(
                         icon = Icons.Outlined.History,

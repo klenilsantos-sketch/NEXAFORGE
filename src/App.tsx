@@ -306,6 +306,8 @@ export default function App() {
   const [activeRestrictionProfileId, setActiveRestrictionProfileId] =
     useState<RestrictionProfileConfig['id']>('Familiar');
   const [generationHistory, setGenerationHistory] = useState<GenerationHistoryEntry[]>([]);
+  const [customizationInitialTab, setCustomizationInitialTab] =
+    useState<'Catálogo' | 'Central de Controle'>('Catálogo');
 
   useEffect(() => {
     fetch('/api/customization/restrictions')
@@ -371,6 +373,17 @@ export default function App() {
     setNotice(null);
     if (target === currentRoute) return;
     setHistoryStack((prev) => [...prev, target]);
+  };
+
+  const openRestrictionsControlCenter = () => {
+    if (!internalStudioUnlocked) return;
+    setCustomizationInitialTab('Central de Controle');
+    setShowOverflow(false);
+    setExtraFlag(false);
+    setNotice(null);
+    if (currentRoute !== 'customization') {
+      setHistoryStack((prev) => [...prev, 'customization']);
+    }
   };
 
   const selectPrimaryTab = (target: ScreenRoute) => {
@@ -560,7 +573,19 @@ export default function App() {
       case 'home':
         return [
           { id: 'history', label: 'Histórico', onSelect: () => navigateTo('history') },
-          { id: 'custom', label: 'Central de Personalização', onSelect: () => navigateTo('customization') },
+          {
+            id: 'rest_ctrl',
+            label: 'Central de Controle das Restrições',
+            onSelect: openRestrictionsControlCenter,
+          },
+          {
+            id: 'custom',
+            label: 'Central de Personalização',
+            onSelect: () => {
+              setCustomizationInitialTab('Catálogo');
+              navigateTo('customization');
+            },
+          },
         ];
       case 'image_editor':
         return [
@@ -959,7 +984,12 @@ export default function App() {
                 <button
                   key={tab.route}
                   type="button"
-                  onClick={() => navigateTo(tab.route)}
+                  onClick={() => {
+                    if (tab.route === 'customization') {
+                      setCustomizationInitialTab('Catálogo');
+                    }
+                    navigateTo(tab.route);
+                  }}
                   className={`whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
                     currentRoute === tab.route
                       ? 'bg-[#1A365D] text-white'
@@ -1048,6 +1078,7 @@ export default function App() {
                 setRedoStack([]);
                 invalidateSelectionState();
               }}
+              onOpenRestrictionsControl={openRestrictionsControlCenter}
               onNavigate={navigateTo}
               onActionNotice={setNotice}
             />
@@ -1080,6 +1111,10 @@ export default function App() {
               regions={regions}
               paintedMaskDataUrl={paintedMaskDataUrl}
               isSelectionApproved={isSelectionApproved}
+              positivePrompt={positivePrompt}
+              negativePrompt={negativePrompt}
+              restrictionProfile={activeRestrictionProfile}
+              expectedImageFingerprint={buildImageFingerprint(importedImage)}
               extraPanelFlag={extraFlag}
               onRegionsChange={(nextRegions) => {
                 setRegions(nextRegions);
@@ -1105,6 +1140,10 @@ export default function App() {
               regions={regions}
               paintedMaskDataUrl={paintedMaskDataUrl}
               refinementReport={refinementReport}
+              positivePrompt={positivePrompt}
+              negativePrompt={negativePrompt}
+              restrictionProfile={activeRestrictionProfile}
+              expectedImageFingerprint={buildImageFingerprint(importedImage)}
               onRefinementComplete={(report) => {
                 setRefinementReport(report);
                 setIsSelectionApproved(false);
@@ -1198,6 +1237,7 @@ export default function App() {
 
           {currentRoute === 'customization' && (
             <CustomizationView
+              initialTab={customizationInitialTab}
               restrictionProfiles={restrictionProfiles}
               activeRestrictionProfileId={activeRestrictionProfileId}
               onUpdateRestrictions={(activeId, profiles) => {

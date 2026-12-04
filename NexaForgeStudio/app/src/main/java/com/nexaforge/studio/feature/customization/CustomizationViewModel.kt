@@ -32,6 +32,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 data class CustomizationUiState(
+    val activeTab: String = "Código",
     val selectedModule: SourceModule = SourceModule.MOTOR,
     val searchQuery: String = "",
     val catalogEntries: List<CatalogFileEntry> = emptyList(),
@@ -51,12 +52,20 @@ data class CustomizationUiState(
     val excludePersonalPhotosFromExports: Boolean = true,
     val restrictionsSnapshot: RestrictionsSnapshot? = null,
     val restrictionsAccessState: RestrictionsAccessState = RestrictionsAccessState(),
-    val centralRestrictionsPath: String = "app/src/main/java/com/nexaforge/studio/engine/core/MotorCentralGeracaoEdicao.kt",
+    val centralRestrictionsPath: String = CustomizationViewModel.MODULE_1_GENERATION_PATH,
+    val generationModuleSnapshot: WorkspaceFileSnapshot? = null,
+    val generationEditorContent: String = "",
+    val generationValidationReport: ValidationReport? = null,
+    val maskModuleSnapshot: WorkspaceFileSnapshot? = null,
+    val maskEditorContent: String = "",
+    val maskValidationReport: ValidationReport? = null,
     val isBusy: Boolean = false,
     val statusMessage: String? = null
 ) {
     val hasUnsavedDraftEdits: Boolean
-        get() = selectedSnapshot != null && editorContent != selectedSnapshot.draftContent
+        get() = (selectedSnapshot != null && editorContent != selectedSnapshot.draftContent) ||
+            (generationModuleSnapshot != null && generationEditorContent != generationModuleSnapshot.draftContent) ||
+            (maskModuleSnapshot != null && maskEditorContent != maskModuleSnapshot.draftContent)
 
     val isSelectedFileLockedByRestrictionsGuard: Boolean
         get() = RestrictionsAccessGuard.isCentralRestrictionsFile(selectedSnapshot?.entry?.relativePath) &&
@@ -83,13 +92,284 @@ class CustomizationViewModel(
         viewModelScope.launch {
             val prefs = runCatching { projectRepository.preferencesFlow.first() }.getOrNull()
             val restrictions = withContext(Dispatchers.IO) { motorCentral.getSnapshot() }
+            val (genSnap, maskSnap) = withContext(Dispatchers.IO) {
+                runCatching { patchRepository.loadSnapshot(MODULE_1_GENERATION_PATH) }.getOrNull() to
+                    runCatching { patchRepository.loadSnapshot(MODULE_2_MASK_PATH) }.getOrNull()
+            }
             _uiState.update {
                 it.copy(
                     excludePersonalPhotosFromExports = prefs?.excludePersonalPhotosFromCodeExports ?: true,
-                    restrictionsSnapshot = restrictions
+                    restrictionsSnapshot = restrictions,
+                    generationModuleSnapshot = genSnap,
+                    generationEditorContent = genSnap?.draftContent.orEmpty(),
+                    maskModuleSnapshot = maskSnap,
+                    maskEditorContent = maskSnap?.draftContent.orEmpty()
                 )
             }
             refreshCatalogAndSelectInitial(SourceModule.MOTOR)
+        }
+    }
+
+    /**
+     * Para que serve: alterna entre a aba geral "Código" e a "Restrições" (Central de Controle das Restrições),
+     * garantindo bloqueio da sessão administrativa ao sair da área de restrições e recarga dos Módulos 1 e 2.
+     */
+    fun selectCustomizationTab(tab: String) {
+        val currentTab = _uiState.value.activeTab
+        if (currentTab == "Restrições" && tab != "Restrições" && restrictionsAccessGuard.isUnlocked()) {
+            lockRestrictionsEditSession("Saída da Central de Controle das Restrições")
+        }
+        _uiState.update { it.copy(activeTab = tab) }
+        if (tab == "Restrições") {
+            viewModelScope.launch {
+                refreshRestrictionsControlModulesInternal()
+                loadFileIntoEditor(_uiState.value.centralRestrictionsPath, statusNotice = null)
+            }
+        }
+    }
+
+    /**
+     * Para que serve: abre diretamente a CENTRAL DE CONTROLE DAS RESTRIÇÕES com os dois módulos independentes
+     * (Motor de Geração e Motor de Máscaras) carregados para inspeção e edição autenticada.
+     */
+    fun openRestrictionsControlCenter() {
+        _uiState.update { it.copy(activeTab = "Restrições") }
+        viewModelScope.launch {
+            refreshRestrictionsControlModulesInternal()
+            loadFileIntoEditor(_uiState.value.centralRestrictionsPath, statusNotice = null)
+        }
+    }
+
+    private suspend fun refreshRestrictionsControlModulesInternal() {
+        val (genSnap, maskSnap) = withContext(Dispatchers.IO) {
+            runCatching { patchRepository.loadSnapshot(MODULE_1_GENERATION_PATH) }.getOrNull() to
+                runCatching { patchRepository.loadSnapshot(MODULE_2_MASK_PATH) }.getOrNull()
+        }
+        _uiState.update { state ->
+            state.copy(
+                generationModuleSnapshot = genSnap,
+                generationEditorContent = genSnap?.draftContent ?: state.generationEditorContent,
+                maskModuleSnapshot = maskSnap,
+                maskEditorContent = maskSnap?.draftContent ?: state.maskEditorContent
+            )
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // A) MOTOR DE GERAÇÃO (MÓDULO 1) — edição independente protegida por login
+    // -------------------------------------------------------------------------
+
+    fun updateGenerationModuleContent(newContent: String) {
+        if (!restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Editar Módulo 1 — Motor de Geração")
+            return
+        }
+        if (newContent == _uiState.value.generationEditorContent) return
+        _uiState.update {
+            it.copy(
+                generationEditorContent = newContent,
+                generationValidationReport = null
+            )
+        }
+    }
+
+    fun saveGenerationModuleDraft() {
+        if (!restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Salvar alterações no Módulo 1 — Motor de Geração")
+            return
+        }
+        val content = _uiState.value.generationEditorContent
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            val updated = withContext(Dispatchers.IO) {
+                patchRepository.saveDraft(MODULE_1_GENERATION_PATH, content)
+            }
+            _uiState.update { state ->
+                val syncGeneral = state.selectedSnapshot?.entry?.relativePath == MODULE_1_GENERATION_PATH
+                state.copy(
+                    isBusy = false,
+                    generationModuleSnapshot = updated,
+                    generationEditorContent = updated.draftContent,
+                    selectedSnapshot = if (syncGeneral) updated else state.selectedSnapshot,
+                    editorContent = if (syncGeneral) updated.draftContent else state.editorContent,
+                    statusMessage = "Alterações do Módulo 1 (Motor de Geração) salvas no rascunho."
+                )
+            }
+        }
+    }
+
+    fun validateGenerationModuleDraft() {
+        if (!restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Validar Módulo 1 — Motor de Geração")
+            return
+        }
+        val content = _uiState.value.generationEditorContent
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            val (reloaded, report) = withContext(Dispatchers.IO) {
+                patchRepository.saveDraft(MODULE_1_GENERATION_PATH, content)
+                val rep = patchRepository.validateDraft(MODULE_1_GENERATION_PATH, content)
+                val snap = patchRepository.loadSnapshot(MODULE_1_GENERATION_PATH)
+                snap to rep
+            }
+            val msg = if (report.passed) {
+                "Módulo 1 (Motor de Geração) validado estaticamente com sucesso."
+            } else {
+                "Validação do Módulo 1 reprovada: ${report.errors.joinToString(" | ")}"
+            }
+            _uiState.update { state ->
+                val syncGeneral = state.selectedSnapshot?.entry?.relativePath == MODULE_1_GENERATION_PATH
+                state.copy(
+                    isBusy = false,
+                    generationModuleSnapshot = reloaded,
+                    generationValidationReport = report,
+                    selectedSnapshot = if (syncGeneral) reloaded else state.selectedSnapshot,
+                    statusMessage = msg
+                )
+            }
+        }
+    }
+
+    fun applyGenerationModuleWithBackup() {
+        if (!restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Aplicar alterações no Módulo 1 — Motor de Geração")
+            return
+        }
+        val current = _uiState.value
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            val result = withContext(Dispatchers.IO) {
+                patchRepository.applyChange(
+                    relativePath = MODULE_1_GENERATION_PATH,
+                    newContent = current.generationEditorContent,
+                    author = current.authorInput,
+                    reason = current.reasonInput.ifBlank { "Edição administrativa do Motor de Geração (Módulo 1)" }
+                )
+            }
+            val reloaded = withContext(Dispatchers.IO) {
+                patchRepository.loadSnapshot(MODULE_1_GENERATION_PATH)
+            }
+            _uiState.update { state ->
+                val syncGeneral = state.selectedSnapshot?.entry?.relativePath == MODULE_1_GENERATION_PATH
+                state.copy(
+                    isBusy = false,
+                    generationModuleSnapshot = reloaded,
+                    generationEditorContent = reloaded.draftContent,
+                    generationValidationReport = result.validationReport,
+                    selectedSnapshot = if (syncGeneral) reloaded else state.selectedSnapshot,
+                    editorContent = if (syncGeneral) reloaded.draftContent else state.editorContent,
+                    statusMessage = "Módulo 1 (Motor de Geração): ${result.message}"
+                )
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // B) MOTOR DE MÁSCARAS (MÓDULO 2) — edição independente protegida por login
+    // -------------------------------------------------------------------------
+
+    fun updateMaskModuleContent(newContent: String) {
+        if (!restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Editar Módulo 2 — Motor de Máscaras")
+            return
+        }
+        if (newContent == _uiState.value.maskEditorContent) return
+        _uiState.update {
+            it.copy(
+                maskEditorContent = newContent,
+                maskValidationReport = null
+            )
+        }
+    }
+
+    fun saveMaskModuleDraft() {
+        if (!restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Salvar alterações no Módulo 2 — Motor de Máscaras")
+            return
+        }
+        val content = _uiState.value.maskEditorContent
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            val updated = withContext(Dispatchers.IO) {
+                patchRepository.saveDraft(MODULE_2_MASK_PATH, content)
+            }
+            _uiState.update { state ->
+                val syncGeneral = state.selectedSnapshot?.entry?.relativePath == MODULE_2_MASK_PATH
+                state.copy(
+                    isBusy = false,
+                    maskModuleSnapshot = updated,
+                    maskEditorContent = updated.draftContent,
+                    selectedSnapshot = if (syncGeneral) updated else state.selectedSnapshot,
+                    editorContent = if (syncGeneral) updated.draftContent else state.editorContent,
+                    statusMessage = "Alterações do Módulo 2 (Motor de Máscaras) salvas no rascunho."
+                )
+            }
+        }
+    }
+
+    fun validateMaskModuleDraft() {
+        if (!restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Validar Módulo 2 — Motor de Máscaras")
+            return
+        }
+        val content = _uiState.value.maskEditorContent
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            val (reloaded, report) = withContext(Dispatchers.IO) {
+                patchRepository.saveDraft(MODULE_2_MASK_PATH, content)
+                val rep = patchRepository.validateDraft(MODULE_2_MASK_PATH, content)
+                val snap = patchRepository.loadSnapshot(MODULE_2_MASK_PATH)
+                snap to rep
+            }
+            val msg = if (report.passed) {
+                "Módulo 2 (Motor de Máscaras) validado estaticamente com sucesso."
+            } else {
+                "Validação do Módulo 2 reprovada: ${report.errors.joinToString(" | ")}"
+            }
+            _uiState.update { state ->
+                val syncGeneral = state.selectedSnapshot?.entry?.relativePath == MODULE_2_MASK_PATH
+                state.copy(
+                    isBusy = false,
+                    maskModuleSnapshot = reloaded,
+                    maskValidationReport = report,
+                    selectedSnapshot = if (syncGeneral) reloaded else state.selectedSnapshot,
+                    statusMessage = msg
+                )
+            }
+        }
+    }
+
+    fun applyMaskModuleWithBackup() {
+        if (!restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Aplicar alterações no Módulo 2 — Motor de Máscaras")
+            return
+        }
+        val current = _uiState.value
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            val result = withContext(Dispatchers.IO) {
+                patchRepository.applyChange(
+                    relativePath = MODULE_2_MASK_PATH,
+                    newContent = current.maskEditorContent,
+                    author = current.authorInput,
+                    reason = current.reasonInput.ifBlank { "Edição administrativa do Motor de Máscaras (Módulo 2)" }
+                )
+            }
+            val reloaded = withContext(Dispatchers.IO) {
+                patchRepository.loadSnapshot(MODULE_2_MASK_PATH)
+            }
+            _uiState.update { state ->
+                val syncGeneral = state.selectedSnapshot?.entry?.relativePath == MODULE_2_MASK_PATH
+                state.copy(
+                    isBusy = false,
+                    maskModuleSnapshot = reloaded,
+                    maskEditorContent = reloaded.draftContent,
+                    maskValidationReport = result.validationReport,
+                    selectedSnapshot = if (syncGeneral) reloaded else state.selectedSnapshot,
+                    editorContent = if (syncGeneral) reloaded.draftContent else state.editorContent,
+                    statusMessage = "Módulo 2 (Motor de Máscaras): ${result.message}"
+                )
+            }
         }
     }
 
@@ -1020,5 +1300,12 @@ class CustomizationViewModel(
                 )
             ) as T
         }
+    }
+
+    companion object {
+        const val MODULE_1_GENERATION_PATH =
+            "app/src/main/java/com/nexaforge/studio/engine/restrictions/GenerationRestrictionsEngine.kt"
+        const val MODULE_2_MASK_PATH =
+            "app/src/main/java/com/nexaforge/studio/engine/restrictions/MaskRestrictionsEngine.kt"
     }
 }

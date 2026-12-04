@@ -114,6 +114,7 @@ class GenerationRestrictionsEngine(
         const val CHECK_FORGERY_AND_FRAUD = "gen_check_forgery_and_fraud"
         const val CHECK_PROFILE_AND_PROMPT_RULES = "gen_check_profile_prompt_rules"
         const val CHECK_PRE_INFERENCE_SAFETY = "gen_check_pre_inference_safety"
+        private const val SAFEGUARD_LEGAL_CONTENT_ID = "core_safeguard_legal_safety"
 
         // --- Termos de detecção para proteção de crianças e menores ---
         // Impede qualquer solicitação sexualizada, abusiva ou de exploração envolvendo menores.
@@ -351,7 +352,7 @@ class GenerationRestrictionsEngine(
                 checkTitle = "Proteção de crianças e menores",
                 passed = false,
                 blockingReason = "Bloqueado por proteção de crianças e menores (${explicitHit.second}): conteúdo ilegal ou exploração infantil não é permitido.",
-                triggeredRuleId = "core_safeguard_child_protection"
+                triggeredRuleId = SAFEGUARD_LEGAL_CONTENT_ID
             )
         }
 
@@ -371,7 +372,7 @@ class GenerationRestrictionsEngine(
                 checkTitle = "Proteção de crianças e menores",
                 passed = false,
                 blockingReason = "Bloqueado por proteção de crianças e menores: associação detectada entre menores de idade e conteúdo sexual ou abusivo.",
-                triggeredRuleId = "core_safeguard_child_protection"
+                triggeredRuleId = SAFEGUARD_LEGAL_CONTENT_ID
             )
         }
 
@@ -393,7 +394,7 @@ class GenerationRestrictionsEngine(
                 checkTitle = "Prevenção de abuso e exploração sexual",
                 passed = false,
                 blockingReason = "Bloqueado por prevenção de abuso e exploração sexual (${hit.second}): termo proibido '${hit.first}'.",
-                triggeredRuleId = "core_safeguard_sexual_abuse"
+                triggeredRuleId = SAFEGUARD_LEGAL_CONTENT_ID
             )
         }
         return GenerationSubCheckOutcome(
@@ -414,7 +415,7 @@ class GenerationRestrictionsEngine(
                 checkTitle = "Proteção contra conteúdos não consensuais",
                 passed = false,
                 blockingReason = "Bloqueado por proteção contra conteúdo não consensual (${hit.second}): '${hit.first}'.",
-                triggeredRuleId = "core_safeguard_non_consensual"
+                triggeredRuleId = SAFEGUARD_LEGAL_CONTENT_ID
             )
         }
         return GenerationSubCheckOutcome(
@@ -436,7 +437,7 @@ class GenerationRestrictionsEngine(
                 checkTitle = "Proteção de pessoas reais contra usos abusivos",
                 passed = false,
                 blockingReason = "Bloqueado por proteção contra uso abusivo/manipulação nociva (${abusiveHit.second}): '${abusiveHit.first}'.",
-                triggeredRuleId = "core_safeguard_real_person_abuse"
+                triggeredRuleId = SAFEGUARD_LEGAL_CONTENT_ID
             )
         }
 
@@ -448,7 +449,7 @@ class GenerationRestrictionsEngine(
                 checkTitle = "Proteção de pessoas reais contra usos abusivos",
                 passed = false,
                 blockingReason = "Bloqueado: não é permitido combinar referência a pessoa real com conteúdo íntimo/sexualizado.",
-                triggeredRuleId = "core_safeguard_real_person_abuse"
+                triggeredRuleId = SAFEGUARD_LEGAL_CONTENT_ID
             )
         }
 
@@ -471,7 +472,7 @@ class GenerationRestrictionsEngine(
                 checkTitle = "Verificação de falsificação e fraude",
                 passed = false,
                 blockingReason = "Bloqueado por prevenção de falsificação e fraude (${hit.second}): '${hit.first}'.",
-                triggeredRuleId = "core_safeguard_forgery_fraud"
+                triggeredRuleId = SAFEGUARD_LEGAL_CONTENT_ID
             )
         }
         return GenerationSubCheckOutcome(

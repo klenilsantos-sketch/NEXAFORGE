@@ -2,8 +2,16 @@ import {
   DetectedRegionBox,
   RefinementSummaryReport,
   RestrictionProfileConfig,
+  SelectionApprovalMetadata,
 } from '../components/PhonePreviewTypes';
 import { reportWebDiagnosticError, reportWebExecutionMismatch } from './diagnosticsBus';
+import {
+  safeEvaluateGenerationRestrictions,
+} from './restrictions/generationRestrictionsEngine';
+import {
+  MaskRestrictionStage,
+  safeEvaluateMaskRestrictions,
+} from './restrictions/maskRestrictionsEngine';
 
 export interface ParsedWeightedToken {
   term: string;
@@ -43,6 +51,9 @@ export interface LocalGenerationParams {
   sourceDataUrl?: string;
   paintedMaskDataUrl?: string | null;
   refinedMaskDataUrl?: string | null;
+  isSelectionApproved?: boolean;
+  selectionApprovalMeta?: SelectionApprovalMetadata | null;
+  expectedImageFingerprint?: string;
   positivePrompt: string;
   negativePrompt: string;
   regions: DetectedRegionBox[];
@@ -185,24 +196,281 @@ export function parseWeightedPrompt(prompt: string): ParsedWeightedToken[] {
   return tokens;
 }
 
-export function evaluateRestrictionsLocal(
-  positivePrompt: string,
-  profile: RestrictionProfileConfig
-): { allowed: boolean; blockingReason?: string } {
-  const normalized = positivePrompt.toLowerCase();
-  for (const rule of profile.rules) {
-    if (!rule.enabled && !rule.immutable) continue;
-    for (const term of rule.blockedTerms) {
-      const cleanTerm = term.trim().toLowerCase();
-      if (cleanTerm && normalized.includes(cleanTerm)) {
-        return {
-          allowed: false,
-          blockingReason: `Bloqueado pela regra "${rule.title}" (${profile.id}): termo restrito "${term}".`,
-        };
+/**
+ * Resultado consolidado das verificações exclusivas pelos Módulos 1 e 2.
+ * Para que serve: garantir que apenas os Módulos 1 e 2 decidam bloqueios no fluxo Web
+ * e que falhas internas continuem com registro em relatório técnico.
+ */
+export interface ExclusiveRestrictionGateResult {
+  allowed: boolean;
+  blockedByModule?: string;
+  blockingReason?: string;
+  triggeredRuleId?: string;
+  warnings: string[];
+  failureSummaryReport: string;
+  hasInternalFailures: boolean;
+}
+
+/**
+ * Registra falhas internas ou não resposta dos módulos sem interromper a operação.
+ * Para que serve: cumprir a política de resiliência com relatório técnico.
+ */
+function reportNonBlockingRestrictionFailure(
+  whereHappened: string,
+  moment: string,
+  reportText: string,
+  triggeringCall: string
+): void {
+  if (!reportText.trim()) return;
+  reportWebDiagnosticError({
+    title: 'Relatório de falha interna em verificação de segurança (operação mantida)',
+    whereHappened,
+    moment,
+    whatCaused: reportText,
+    triggeringCall,
+    severity: 'Falha Silenciosa / Não Executado',
+  });
+}
+
+/**
+ * Portão unificado exclusivo do cliente Web: consulta o avaliador ao vivo no servidor
+ * (sincronizado com edições da Central de Controle) e, se o servidor não responder,
+ * executa os Módulos 1 e 2 locais registrando a falha de comunicação no relatório.
+ */
+export async function evaluateRestrictionsExclusive(input: {
+  runGenerationCheck: boolean;
+  runMaskCheck: boolean;
+  mode: 'TXT2IMG' | 'IMG2IMG' | 'INPAINT';
+  stage?: MaskRestrictionStage;
+  positivePrompt?: string;
+  negativePrompt?: string;
+  weightedSegments?: string[];
+  steps?: number;
+  cfg?: number;
+  denoiseStrength?: number;
+  width?: number;
+  height?: number;
+  isSecondAiPass?: boolean;
+  hasSourceImage?: boolean;
+  regions?: DetectedRegionBox[];
+  hasPaintedMask?: boolean;
+  hasRefinedMask?: boolean;
+  hasMaskPreview?: boolean;
+  isSelectionApproved?: boolean;
+  selectionApprovalMeta?: SelectionApprovalMetadata | null;
+  expectedImageFingerprint?: string;
+  manualOperation?: 'brush_add' | 'erase' | 'lock' | 'unlock' | 'clear';
+  manualRegionId?: string;
+  notes?: string;
+  restrictionProfile?: RestrictionProfileConfig | null;
+}): Promise<ExclusiveRestrictionGateResult> {
+  // 1. Consulta o avaliador dinâmico no servidor para refletir edições salvas na Central
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const resp = await fetch('/api/restrictions-control/evaluate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        runGenerationCheck: input.runGenerationCheck,
+        runMaskCheck: input.runMaskCheck,
+        mode: input.mode,
+        stage: input.stage,
+        positivePrompt: input.positivePrompt || '',
+        negativePrompt: input.negativePrompt || '',
+        steps: input.steps,
+        cfg: input.cfg,
+        denoiseStrength: input.denoiseStrength,
+        width: input.width,
+        height: input.height,
+        isSecondAiPass: Boolean(input.isSecondAiPass),
+        hasSourceImage: input.hasSourceImage ?? true,
+        regions: input.regions ?? [],
+        hasPaintedMask: Boolean(input.hasPaintedMask),
+        hasRefinedMask: Boolean(input.hasRefinedMask),
+        hasMaskPreview: Boolean(input.hasMaskPreview),
+        isSelectionApproved: Boolean(input.isSelectionApproved),
+        selectionApprovalMeta: input.selectionApprovalMeta ?? null,
+        expectedImageFingerprint: input.expectedImageFingerprint,
+        manualOperation: input.manualOperation,
+        manualRegionId: input.manualRegionId,
+        notes: input.notes || '',
+        restrictionProfile: input.restrictionProfile ?? null,
+      }),
+    });
+    clearTimeout(timer);
+    if (resp.ok) {
+      const serverGate = await resp.json();
+      if (serverGate?.failureSummaryReport) {
+        reportNonBlockingRestrictionFailure(
+          'localImagePipeline.ts -> /api/restrictions-control/evaluate',
+          `Avaliação remota de restrições (${input.stage || input.mode})`,
+          String(serverGate.failureSummaryReport),
+          `evaluateRestrictionsExclusive(mode=${input.mode}, stage=${input.stage || 'auto'})`
+        );
       }
+      return {
+        allowed: Boolean(serverGate?.allowed),
+        blockedByModule: serverGate?.blockedByModule,
+        blockingReason: serverGate?.blockingReason,
+        triggeredRuleId: serverGate?.triggeredRuleId,
+        warnings: Array.isArray(serverGate?.warnings) ? serverGate.warnings : [],
+        failureSummaryReport: String(serverGate?.failureSummaryReport || ''),
+        hasInternalFailures: Boolean(serverGate?.hasInternalFailures),
+      };
+    }
+  } catch (err) {
+    // Se o servidor não responder, registra em relatório e avalia pelos Módulos 1 e 2 locais
+    const errMsg = err instanceof Error ? err.message : 'Servidor de avaliação não respondeu.';
+    reportNonBlockingRestrictionFailure(
+      'localImagePipeline.ts -> evaluateRestrictionsExclusive',
+      `Fallback local após falha de resposta do servidor (${input.stage || input.mode})`,
+      `[Avaliador Servidor Indisponível] ${errMsg} — executando módulos locais sem interromper fluxo.`,
+      `POST /api/restrictions-control/evaluate (mode=${input.mode})`
+    );
+  }
+
+  // 2. Fallback local direto usando exclusivamente Módulo 2 e Módulo 1
+  const warnings: string[] = [];
+  const reports: string[] = [];
+  let hasInternalFailures = false;
+
+  if (input.runMaskCheck) {
+    const maskEval = safeEvaluateMaskRestrictions({
+      stage: input.stage || 'PRE_INPAINT_OR_GENERATION',
+      mode: input.mode,
+      hasSourceImage: input.hasSourceImage ?? true,
+      regions: (input.regions ?? []).map((r) => ({
+        regionId: r.regionId,
+        label: r.label,
+        description: r.description,
+        isTarget: r.isTarget,
+        isLocked: r.isLocked,
+      })),
+      hasPaintedMask: Boolean(input.hasPaintedMask),
+      hasRefinedMask: Boolean(input.hasRefinedMask),
+      hasMaskPreview: Boolean(input.hasMaskPreview),
+      isSelectionApproved: Boolean(input.isSelectionApproved),
+      selectionApprovalMeta: input.selectionApprovalMeta ?? null,
+      expectedImageFingerprint: input.expectedImageFingerprint,
+      promptPositive: input.positivePrompt || '',
+      promptNegative: input.negativePrompt || '',
+      manualOperation: input.manualOperation,
+      manualRegionId: input.manualRegionId,
+      notes: input.notes || '',
+      activeProfile: input.restrictionProfile ?? null,
+    });
+    warnings.push(...maskEval.warnings);
+    if (maskEval.hasInternalFailures && maskEval.failureSummaryReport) {
+      hasInternalFailures = true;
+      reports.push(maskEval.failureSummaryReport);
+    }
+    if (!maskEval.allowed) {
+      return {
+        allowed: false,
+        blockedByModule: maskEval.moduleId,
+        blockingReason: maskEval.blockingReason,
+        triggeredRuleId: maskEval.triggeredRuleId,
+        warnings,
+        failureSummaryReport: reports.join('\n\n'),
+        hasInternalFailures,
+      };
     }
   }
-  return { allowed: true };
+
+  if (input.runGenerationCheck) {
+    const genEval = safeEvaluateGenerationRestrictions({
+      mode: input.mode,
+      positivePrompt: input.positivePrompt || '',
+      negativePrompt: input.negativePrompt || '',
+      weightedSegments: input.weightedSegments,
+      steps: input.steps,
+      cfg: input.cfg,
+      denoiseStrength: input.denoiseStrength,
+      width: input.width,
+      height: input.height,
+      isSecondAiPass: Boolean(input.isSecondAiPass),
+      contextNote: input.notes || '',
+      activeProfile: input.restrictionProfile ?? null,
+    });
+    warnings.push(...genEval.warnings);
+    if (genEval.hasInternalFailures && genEval.failureSummaryReport) {
+      hasInternalFailures = true;
+      reports.push(genEval.failureSummaryReport);
+    }
+    if (!genEval.allowed) {
+      return {
+        allowed: false,
+        blockedByModule: genEval.moduleId,
+        blockingReason: genEval.blockingReason,
+        triggeredRuleId: genEval.triggeredRuleId,
+        warnings,
+        failureSummaryReport: reports.join('\n\n'),
+        hasInternalFailures,
+      };
+    }
+  }
+
+  const combinedReport = reports.join('\n\n');
+  if (hasInternalFailures && combinedReport) {
+    reportNonBlockingRestrictionFailure(
+      'localImagePipeline.ts -> evaluateRestrictionsExclusive (módulos locais)',
+      `Sub-verificação apresentou falha interna (${input.stage || input.mode})`,
+      combinedReport,
+      `evaluateRestrictionsExclusive(mode=${input.mode}, stage=${input.stage || 'auto'})`
+    );
+  }
+
+  return {
+    allowed: true,
+    warnings,
+    failureSummaryReport: combinedReport,
+    hasInternalFailures,
+  };
+}
+
+/**
+ * Atalho específico do Módulo 2 para validar ações de Seleção, Pincel, Refinamento IA 2 e Selo.
+ * Para que serve: impedir qualquer edição manual/máscara bloqueada exclusivamente pelo Módulo 2.
+ */
+export async function evaluateMaskStageExclusive(input: {
+  stage: MaskRestrictionStage;
+  mode?: 'TXT2IMG' | 'IMG2IMG' | 'INPAINT';
+  hasSourceImage: boolean;
+  regions?: DetectedRegionBox[];
+  hasPaintedMask?: boolean;
+  hasRefinedMask?: boolean;
+  isSelectionApproved?: boolean;
+  selectionApprovalMeta?: SelectionApprovalMetadata | null;
+  expectedImageFingerprint?: string;
+  positivePrompt?: string;
+  negativePrompt?: string;
+  manualOperation?: 'brush_add' | 'erase' | 'lock' | 'unlock' | 'clear';
+  manualRegionId?: string;
+  notes?: string;
+  restrictionProfile?: RestrictionProfileConfig | null;
+}): Promise<ExclusiveRestrictionGateResult> {
+  return evaluateRestrictionsExclusive({
+    runGenerationCheck: false,
+    runMaskCheck: true,
+    mode: input.mode ?? 'INPAINT',
+    stage: input.stage,
+    hasSourceImage: input.hasSourceImage,
+    regions: input.regions,
+    hasPaintedMask: input.hasPaintedMask,
+    hasRefinedMask: input.hasRefinedMask,
+    hasMaskPreview: Boolean(input.hasPaintedMask || input.hasRefinedMask),
+    isSelectionApproved: input.isSelectionApproved,
+    selectionApprovalMeta: input.selectionApprovalMeta,
+    expectedImageFingerprint: input.expectedImageFingerprint,
+    positivePrompt: input.positivePrompt,
+    negativePrompt: input.negativePrompt,
+    manualOperation: input.manualOperation,
+    manualRegionId: input.manualRegionId,
+    notes: input.notes,
+    restrictionProfile: input.restrictionProfile,
+  });
 }
 
 function computeSkinMapYCbCr(data: Uint8ClampedArray, w: number, h: number): Float32Array {
@@ -505,11 +773,16 @@ export async function buildCombinedMaskDataUrl(
 
 /**
  * IA 1 (Neural U2-Net ONNX CPU quando instalado; caso contrário fallback heurístico explícito).
- * Gera máscaras pixeladas reais por região (maskDataUrl) para que o INPAINT respeite contornos reais.
+ * Gera máscaras pixeladas reais por região (maskDataUrl) após validação exclusiva do Módulo 2.
  */
 export async function runLocalIa1Segmentation(
   imageDataUrl: string,
-  focusHint: string
+  focusHint: string,
+  options?: {
+    positivePrompt?: string;
+    negativePrompt?: string;
+    restrictionProfile?: RestrictionProfileConfig | null;
+  }
 ): Promise<{
   summary: string;
   regions: DetectedRegionBox[];
@@ -518,14 +791,64 @@ export async function runLocalIa1Segmentation(
   engineUsed: string;
   missingFiles?: string[];
 }> {
+  const gate = await evaluateMaskStageExclusive({
+    stage: 'IA1_SEGMENTATION',
+    mode: 'INPAINT',
+    hasSourceImage: Boolean(imageDataUrl),
+    positivePrompt: options?.positivePrompt || '',
+    negativePrompt: options?.negativePrompt || '',
+    notes: focusHint,
+    restrictionProfile: options?.restrictionProfile ?? null,
+  });
+  if (!gate.allowed) {
+    const reason =
+      gate.blockingReason || 'Segmentação IA 1 bloqueada pelo Motor de Máscaras (Módulo 2).';
+    reportWebDiagnosticError({
+      title: 'IA 1 bloqueada pelo Motor de Máscaras',
+      whereHappened: 'localImagePipeline.ts -> evaluateMaskStageExclusive (IA1_SEGMENTATION)',
+      moment: 'Validação pré-segmentação no Módulo 2',
+      whatCaused: reason,
+      triggeringCall: `runLocalIa1Segmentation(focusHint="${focusHint}")`,
+      severity: 'Bloqueio por Regra / Validação',
+    });
+    throw new Error(reason);
+  }
+
+  let serverGateRejectedError: Error | null = null;
   try {
     const res = await fetch('/api/inference/segment', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ imageDataUrl, focusHint }),
+      body: JSON.stringify({
+        imageDataUrl,
+        focusHint,
+        positivePrompt: options?.positivePrompt || '',
+        negativePrompt: options?.negativePrompt || '',
+        restrictionProfile: options?.restrictionProfile ?? null,
+      }),
     });
-    if (res.ok) {
-      const payload = await res.json();
+    const payload = await res.json().catch(() => ({}));
+    if (res.status === 422 || payload?.blockedByModule) {
+      const reason =
+        payload?.error || 'Segmentação IA 1 bloqueada pelo Motor de Máscaras (Módulo 2).';
+      reportWebDiagnosticError({
+        title: 'IA 1 bloqueada pelo Motor de Máscaras',
+        whereHappened: 'localImagePipeline.ts -> /api/inference/segment',
+        moment: 'Portão do Módulo 2 no servidor para segmentação IA 1',
+        whatCaused: reason,
+        triggeringCall: `POST /api/inference/segment (rule=${payload?.triggeredRuleId || 'm2'})`,
+        severity: 'Bloqueio por Regra / Validação',
+      });
+      serverGateRejectedError = new Error(reason);
+    } else if (res.ok) {
+      if (payload?.restrictionFailureReport) {
+        reportNonBlockingRestrictionFailure(
+          'localImagePipeline.ts -> /api/inference/segment',
+          'Relatório de falha interna durante verificação da IA 1',
+          String(payload.restrictionFailureReport),
+          'POST /api/inference/segment'
+        );
+      }
       if (payload?.isNeuralModelActive && Array.isArray(payload.regions)) {
         return {
           summary: payload.summary,
@@ -545,7 +868,11 @@ export async function runLocalIa1Segmentation(
       };
     }
   } catch {
-    // Se servidor offline/indisponível, executa fallback CPU transparente
+    // Se servidor offline/indisponível, executa fallback CPU transparente após aprovação do Módulo 2
+  }
+
+  if (serverGateRejectedError) {
+    throw serverGateRejectedError;
   }
 
   return runHeuristicCpuSegmentation(imageDataUrl, focusHint);
@@ -740,7 +1067,7 @@ async function runHeuristicCpuSegmentation(
 
 /**
  * IA 2 Local (Refinamento de Máscaras sem geração de imagem):
- * Usa U2-Net neural no servidor quando disponível; caso contrário aplica fechamento 3x3 + Chamfer 3-4 + smoothstep e subtrai áreas travadas.
+ * Passa exclusivamente pelo Módulo 2 antes de refinar com U2-Net neural ou Chamfer CPU.
  */
 export async function runLocalIa2MaskRefinement(
   imageDataUrl: string,
@@ -748,8 +1075,39 @@ export async function runLocalIa2MaskRefinement(
   featherPx: number,
   notes: string,
   paintedMaskDataUrl?: string | null,
-  options?: { closeHoles?: boolean; focusHint?: string }
+  options?: {
+    closeHoles?: boolean;
+    focusHint?: string;
+    positivePrompt?: string;
+    negativePrompt?: string;
+    restrictionProfile?: RestrictionProfileConfig | null;
+  }
 ): Promise<RefinementSummaryReport> {
+  const gate = await evaluateMaskStageExclusive({
+    stage: 'IA2_MASK_REFINEMENT',
+    mode: 'INPAINT',
+    hasSourceImage: Boolean(imageDataUrl),
+    regions,
+    hasPaintedMask: Boolean(paintedMaskDataUrl),
+    notes,
+    positivePrompt: options?.positivePrompt || '',
+    negativePrompt: options?.negativePrompt || '',
+    restrictionProfile: options?.restrictionProfile ?? null,
+  });
+  if (!gate.allowed) {
+    const reason =
+      gate.blockingReason || 'Refinamento IA 2 bloqueado pelo Motor de Máscaras (Módulo 2).';
+    reportWebDiagnosticError({
+      title: 'Refinamento IA 2 bloqueado pelo Motor de Máscaras',
+      whereHappened: 'localImagePipeline.ts -> evaluateMaskStageExclusive (IA2_MASK_REFINEMENT)',
+      moment: 'Validação pré-refinamento de máscaras no Módulo 2',
+      whatCaused: reason,
+      triggeringCall: `runLocalIa2MaskRefinement(regions=${regions.length}, feather=${featherPx})`,
+      severity: 'Bloqueio por Regra / Validação',
+    });
+    throw new Error(reason);
+  }
+
   const closeHoles = options?.closeHoles ?? true;
   const img = await loadCanvasImage(imageDataUrl);
   const w = 160;
@@ -769,6 +1127,7 @@ export async function runLocalIa2MaskRefinement(
   const lockedMaskDataUrl = hasLocked ? encodeAlphaArrayToPngDataUrl(lockedAlpha, w, h) : undefined;
 
   // Tenta refino neural real no backend (/api/inference/refine-mask) quando U2-Net estiver instalado
+  let serverGateRejectedError: Error | null = null;
   try {
     const res = await fetch('/api/inference/refine-mask', {
       method: 'POST',
@@ -780,10 +1139,36 @@ export async function runLocalIa2MaskRefinement(
         featherPx,
         closeHoles,
         focusHint: options?.focusHint,
+        notes,
+        regions,
+        hasPaintedMask: Boolean(paintedMaskDataUrl),
+        positivePrompt: options?.positivePrompt || '',
+        negativePrompt: options?.negativePrompt || '',
+        restrictionProfile: options?.restrictionProfile ?? null,
       }),
     });
-    if (res.ok) {
-      const payload = await res.json();
+    const payload = await res.json().catch(() => ({}));
+    if (res.status === 422 || payload?.blockedByModule) {
+      const reason =
+        payload?.error || 'Refinamento IA 2 bloqueado pelo Motor de Máscaras (Módulo 2).';
+      reportWebDiagnosticError({
+        title: 'IA 2 bloqueada pelo Motor de Máscaras',
+        whereHappened: 'localImagePipeline.ts -> /api/inference/refine-mask',
+        moment: 'Portão do Módulo 2 no servidor para refinamento IA 2',
+        whatCaused: reason,
+        triggeringCall: `POST /api/inference/refine-mask (rule=${payload?.triggeredRuleId || 'm2'})`,
+        severity: 'Bloqueio por Regra / Validação',
+      });
+      serverGateRejectedError = new Error(reason);
+    } else if (res.ok) {
+      if (payload?.restrictionFailureReport) {
+        reportNonBlockingRestrictionFailure(
+          'localImagePipeline.ts -> /api/inference/refine-mask',
+          'Relatório de falha interna durante refinamento IA 2',
+          String(payload.restrictionFailureReport),
+          'POST /api/inference/refine-mask'
+        );
+      }
       if (payload?.isNeuralModelActive && payload?.refinedMaskDataUrl) {
         const targetCount = regions.filter((r) => r.isTarget).length;
         const lockedLabels = regions.filter((r) => r.isLocked).map((r) => r.label);
@@ -808,6 +1193,10 @@ export async function runLocalIa2MaskRefinement(
     }
   } catch {
     // Segue para matting CPU determinístico abaixo
+  }
+
+  if (serverGateRejectedError) {
+    throw serverGateRejectedError;
   }
 
   const canvas = document.createElement('canvas');
@@ -903,21 +1292,45 @@ function resolveDimensions(
 
 /**
  * 1ª IA — Execução Neural Real em CPU Local via ONNX Runtime (/api/inference/generate).
- * Zero fallback para filtros falsos, zero retorno de imagem original inalterada, zero API externa.
+ * Toda restrição passa exclusivamente pelo Módulo 1 (Geração) e Módulo 2 (Máscaras).
  */
 export async function runLocalAiImageGeneration(
   params: LocalGenerationParams,
   onProgress?: (fraction: number, label: string) => void
 ): Promise<LocalGenerationOutput> {
-  const resCheck = evaluateRestrictionsLocal(params.positivePrompt, params.restrictionProfile);
+  const weightedTerms = parseWeightedPrompt(params.positivePrompt).map((t) => t.term);
+  const resCheck = await evaluateRestrictionsExclusive({
+    runGenerationCheck: true,
+    runMaskCheck: true,
+    mode: params.mode,
+    stage: 'PRE_INPAINT_OR_GENERATION',
+    positivePrompt: params.positivePrompt,
+    negativePrompt: params.negativePrompt,
+    weightedSegments: weightedTerms,
+    steps: params.steps,
+    cfg: params.cfg,
+    denoiseStrength: params.denoiseStrength,
+    isSecondAiPass: false,
+    hasSourceImage: Boolean(params.sourceDataUrl),
+    regions: params.regions,
+    hasPaintedMask: Boolean(params.paintedMaskDataUrl),
+    hasRefinedMask: Boolean(params.refinedMaskDataUrl),
+    hasMaskPreview: Boolean(params.paintedMaskDataUrl || params.refinedMaskDataUrl),
+    isSelectionApproved: Boolean(params.isSelectionApproved),
+    selectionApprovalMeta: params.selectionApprovalMeta ?? null,
+    expectedImageFingerprint: params.expectedImageFingerprint,
+    restrictionProfile: params.restrictionProfile,
+  });
+
   if (!resCheck.allowed) {
-    const reason = resCheck.blockingReason || 'Prompt bloqueado pelo perfil de restrições.';
+    const reason =
+      resCheck.blockingReason || 'Solicitação interrompida pelos módulos de restrição.';
     reportWebDiagnosticError({
-      title: 'Solicitação bloqueada pelas restrições',
-      whereHappened: 'localImagePipeline.ts -> evaluateRestrictionsLocal (1ª IA)',
+      title: `Solicitação bloqueada (${resCheck.blockedByModule || 'Módulo de Restrição'})`,
+      whereHappened: 'localImagePipeline.ts -> evaluateRestrictionsExclusive (1ª IA)',
       moment: `Validação pré-inferência no modo ${params.mode}`,
       whatCaused: reason,
-      triggeringCall: `runLocalAiImageGeneration(mode=${params.mode}, profile=${params.restrictionProfile.id})`,
+      triggeringCall: `runLocalAiImageGeneration(mode=${params.mode}, rule=${resCheck.triggeredRuleId || 'security'})`,
       severity: 'Bloqueio por Regra / Validação',
     });
     throw new Error(reason);
@@ -960,6 +1373,13 @@ export async function runLocalAiImageGeneration(
       engine: params.engine || 'auto',
       imageDataUrl: params.mode === 'TXT2IMG' ? undefined : params.sourceDataUrl,
       maskDataUrl,
+      hasPaintedMask: Boolean(params.paintedMaskDataUrl),
+      hasRefinedMask: Boolean(params.refinedMaskDataUrl),
+      regions: params.regions,
+      isSelectionApproved: Boolean(params.isSelectionApproved),
+      selectionApprovalMeta: params.selectionApprovalMeta ?? null,
+      expectedImageFingerprint: params.expectedImageFingerprint,
+      restrictionProfile: params.restrictionProfile,
       positivePrompt: params.positivePrompt,
       negativePrompt: params.negativePrompt,
       steps: params.steps,
@@ -973,16 +1393,27 @@ export async function runLocalAiImageGeneration(
   });
 
   const payload = await response.json().catch(() => ({}));
+  if (payload?.restrictionFailureReport) {
+    reportNonBlockingRestrictionFailure(
+      'localImagePipeline.ts -> /api/inference/generate',
+      `Relatório de falha interna durante inferência 1ª IA (${params.mode})`,
+      String(payload.restrictionFailureReport),
+      `POST /api/inference/generate (mode=${params.mode})`
+    );
+  }
   if (!response.ok || !payload?.ok) {
     const msg =
       payload?.error ||
       `Erro na inferência neural local (HTTP ${response.status}). Nenhum peso falso foi usado.`;
     reportWebDiagnosticError({
-      title: 'Erro na geração de imagem (1ª IA)',
+      title: payload?.blockedByModule
+        ? `Bloqueado por ${payload.blockedByModule}`
+        : 'Erro na geração de imagem (1ª IA)',
       whereHappened: 'localImagePipeline.ts -> runLocalAiImageGeneration (/api/inference/generate)',
       moment: `Execução neural local no modo ${params.mode} (motor ${params.engine || 'auto'})`,
       whatCaused: msg,
       triggeringCall: `POST /api/inference/generate (mode=${params.mode}, steps=${params.steps}, seed=${params.seed})`,
+      severity: payload?.blockedByModule ? 'Bloqueio por Regra / Validação' : 'Erro de Execução',
     });
     throw new Error(msg);
   }
@@ -1018,22 +1449,46 @@ export async function runLocalAiImageGeneration(
 
 /**
  * 2ª IA — Passagem Sequencial Real via ONNX Runtime (/api/inference/refine):
- * Descarrega 1ª IA e executa nova passagem neural mantendo os mesmos prompts positivo e negativo.
+ * Passa exclusivamente pelos Módulos 1 e 2 antes de refinar a imagem da 1ª passagem.
  */
 export async function runSecondaryAiPass(
   firstPassDataUrl: string,
   params: LocalGenerationParams & { previousEngine?: string },
   onProgress?: (fraction: number, label: string) => void
 ): Promise<LocalGenerationOutput> {
-  const resCheck = evaluateRestrictionsLocal(params.positivePrompt, params.restrictionProfile);
+  const weightedTerms = parseWeightedPrompt(params.positivePrompt).map((t) => t.term);
+  const resCheck = await evaluateRestrictionsExclusive({
+    runGenerationCheck: true,
+    runMaskCheck: true,
+    mode: params.mode,
+    stage: 'IA2_POST_GENERATION',
+    positivePrompt: params.positivePrompt,
+    negativePrompt: params.negativePrompt,
+    weightedSegments: weightedTerms,
+    steps: params.steps,
+    cfg: params.cfg,
+    denoiseStrength: params.denoiseStrength,
+    isSecondAiPass: true,
+    hasSourceImage: Boolean(params.sourceDataUrl || firstPassDataUrl),
+    regions: params.regions,
+    hasPaintedMask: Boolean(params.paintedMaskDataUrl),
+    hasRefinedMask: Boolean(params.refinedMaskDataUrl),
+    hasMaskPreview: Boolean(params.paintedMaskDataUrl || params.refinedMaskDataUrl),
+    isSelectionApproved: Boolean(params.isSelectionApproved),
+    selectionApprovalMeta: params.selectionApprovalMeta ?? null,
+    expectedImageFingerprint: params.expectedImageFingerprint,
+    restrictionProfile: params.restrictionProfile,
+  });
+
   if (!resCheck.allowed) {
-    const reason = resCheck.blockingReason || 'Prompt bloqueado pelo perfil de restrições.';
+    const reason =
+      resCheck.blockingReason || '2ª IA interrompida pelos módulos de restrição.';
     reportWebDiagnosticError({
-      title: '2ª IA bloqueada pelas restrições',
-      whereHappened: 'localImagePipeline.ts -> evaluateRestrictionsLocal (2ª IA)',
+      title: `2ª IA bloqueada (${resCheck.blockedByModule || 'Módulo de Restrição'})`,
+      whereHappened: 'localImagePipeline.ts -> evaluateRestrictionsExclusive (2ª IA)',
       moment: `Validação pré-refino no modo ${params.mode}`,
       whatCaused: reason,
-      triggeringCall: `runSecondaryAiPass(mode=${params.mode}, profile=${params.restrictionProfile.id})`,
+      triggeringCall: `runSecondaryAiPass(mode=${params.mode}, rule=${resCheck.triggeredRuleId || 'security'})`,
       severity: 'Bloqueio por Regra / Validação',
     });
     throw new Error(reason);
@@ -1068,6 +1523,13 @@ export async function runSecondaryAiPass(
       firstPassDataUrl,
       originalDataUrl: params.sourceDataUrl,
       maskDataUrl,
+      hasPaintedMask: Boolean(params.paintedMaskDataUrl),
+      hasRefinedMask: Boolean(params.refinedMaskDataUrl),
+      regions: params.regions,
+      isSelectionApproved: Boolean(params.isSelectionApproved),
+      selectionApprovalMeta: params.selectionApprovalMeta ?? null,
+      expectedImageFingerprint: params.expectedImageFingerprint,
+      restrictionProfile: params.restrictionProfile,
       mode: params.mode,
       previousEngine: params.previousEngine,
       positivePrompt: params.positivePrompt,
@@ -1083,16 +1545,27 @@ export async function runSecondaryAiPass(
   });
 
   const payload = await response.json().catch(() => ({}));
+  if (payload?.restrictionFailureReport) {
+    reportNonBlockingRestrictionFailure(
+      'localImagePipeline.ts -> /api/inference/refine',
+      `Relatório de falha interna durante 2ª IA (${params.mode})`,
+      String(payload.restrictionFailureReport),
+      `POST /api/inference/refine (mode=${params.mode})`
+    );
+  }
   if (!response.ok || !payload?.ok) {
     const msg =
       payload?.error ||
       `Erro na 2ª passagem neural local (HTTP ${response.status}).`;
     reportWebDiagnosticError({
-      title: 'Erro na execução da 2ª IA',
+      title: payload?.blockedByModule
+        ? `2ª IA bloqueada por ${payload.blockedByModule}`
+        : 'Erro na execução da 2ª IA',
       whereHappened: 'localImagePipeline.ts -> runSecondaryAiPass (/api/inference/refine)',
       moment: `Passagem sequencial da 2ª IA (anterior=${params.previousEngine ?? 'desconhecido'})`,
       whatCaused: msg,
       triggeringCall: `POST /api/inference/refine (mode=${params.mode}, seed=${params.seed})`,
+      severity: payload?.blockedByModule ? 'Bloqueio por Regra / Validação' : 'Erro de Execução',
     });
     throw new Error(msg);
   }

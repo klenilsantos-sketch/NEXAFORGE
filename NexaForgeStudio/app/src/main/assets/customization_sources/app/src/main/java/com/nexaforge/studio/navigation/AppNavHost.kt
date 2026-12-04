@@ -239,7 +239,14 @@ fun AppNavHost(
                     onOpenRefinement = { navController.navigate(Routes.REFINEMENT) },
                     onOpenGeneration = { navigateInternalPrimary(Routes.GENERATION) },
                     onOpenPromptStudio = { navController.navigate(Routes.PROMPT_STUDIO) },
-                    onOpenCustomization = { navController.navigate(Routes.CUSTOMIZATION) },
+                    onOpenCustomization = {
+                        customizationViewModel.selectCustomizationTab("Código")
+                        navController.navigate(Routes.CUSTOMIZATION)
+                    },
+                    onOpenRestrictionsControl = {
+                        customizationViewModel.openRestrictionsControlCenter()
+                        navController.navigate(Routes.CUSTOMIZATION)
+                    },
                     onOpenBackups = { navController.navigate(Routes.SETTINGS_BACKUPS) },
                     onOpenSettings = { navigateInternalPrimary(Routes.SETTINGS) },
                     onOpenHistory = { navController.navigate(Routes.HISTORY) },
@@ -444,10 +451,19 @@ fun AppNavHost(
             ) {
                 CustomizationScreen(
                     uiState = customizationUiState,
+                    onSelectTab = customizationViewModel::selectCustomizationTab,
                     onSelectModule = customizationViewModel::selectModule,
                     onSearchQueryChange = customizationViewModel::updateSearchQuery,
                     onSelectFile = customizationViewModel::selectCatalogFile,
                     onSelectCentralRestrictionsFile = customizationViewModel::selectCentralRestrictionsFile,
+                    onGenerationModuleContentChange = customizationViewModel::updateGenerationModuleContent,
+                    onSaveGenerationModuleDraft = customizationViewModel::saveGenerationModuleDraft,
+                    onValidateGenerationModuleDraft = customizationViewModel::validateGenerationModuleDraft,
+                    onApplyGenerationModuleWithBackup = customizationViewModel::applyGenerationModuleWithBackup,
+                    onMaskModuleContentChange = customizationViewModel::updateMaskModuleContent,
+                    onSaveMaskModuleDraft = customizationViewModel::saveMaskModuleDraft,
+                    onValidateMaskModuleDraft = customizationViewModel::validateMaskModuleDraft,
+                    onApplyMaskModuleWithBackup = customizationViewModel::applyMaskModuleWithBackup,
                     onEditorContentChange = customizationViewModel::updateEditorContent,
                     onClearEditorContent = customizationViewModel::clearEditorContent,
                     onPasteEditorContent = customizationViewModel::pasteEditorContent,

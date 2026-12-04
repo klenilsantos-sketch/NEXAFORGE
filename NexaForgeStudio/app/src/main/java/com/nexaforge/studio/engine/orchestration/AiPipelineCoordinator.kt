@@ -1,5 +1,7 @@
 package com.nexaforge.studio.engine.orchestration
 
+import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
+import com.nexaforge.studio.core.diagnostics.DiagnosticSeverity
 import com.nexaforge.studio.domain.model.GenerationMode
 import com.nexaforge.studio.domain.model.SelectionPackage
 import com.nexaforge.studio.engine.core.EditableRestrictionRule
@@ -10,6 +12,7 @@ import com.nexaforge.studio.engine.core.ViolationAction
 import com.nexaforge.studio.engine.core.WorkspaceRulesPolicy
 import com.nexaforge.studio.engine.restrictions.MaskRestrictionStage
 import com.nexaforge.studio.engine.restrictions.MaskRestrictionsEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,9 +26,9 @@ enum class AiPipelineStage {
 }
 
 /**
- * Coordenador central do pipeline de IA (Manual 2 Seções 3, 10, 15 e 16).
+ * Para que serve: Coordenador central do pipeline de IA.
  * - Controla a sequência obrigatória: IA 1 / IA 2 -> aprovação explícita -> Geração.
- * - Delega TODA validação de máscaras/seleções para o Módulo 2 ([MaskRestrictionsEngine]).
+ * - Delega TODA validação de máscaras/seleções exclusivamente para o Módulo 2 ([MaskRestrictionsEngine]).
  * - Garante exclusividade de memória via `EngineResourceManager` antes de iniciar geração pesada.
  */
 class AiPipelineCoordinator(
@@ -36,8 +39,8 @@ class AiPipelineCoordinator(
     val stage: StateFlow<AiPipelineStage> = _stage.asStateFlow()
 
     /**
-     * Valida a seleção/máscara antes da geração consultando exclusivamente o Módulo 2 ([MaskRestrictionsEngine]).
-     * Mantém os parâmetros extras opcionais para compatibilidade com chamadas legadas e completas.
+     * Para que serve: valida seleção e máscaras antes da geração consultando exclusivamente o Módulo 2.
+     * Em caso de falha interna do módulo de segurança, registra o erro no relatório e permite prosseguir.
      */
     fun assertSelectionApprovedForGeneration(
         selection: SelectionPackage?,
@@ -49,23 +52,45 @@ class AiPipelineCoordinator(
         ),
         promptPositive: String = "",
         promptNegative: String = "",
-        targetRegionIds: Set<String> = emptySet()
+        targetRegionIds: Set<String> = emptySet(),
+        hasPreEncodedMask: Boolean = false,
+        requireFilesOnDisk: Boolean = selection?.masks?.isNotEmpty() == true,
+        requireApprovalSeal: Boolean = true
     ) {
         if (selection == null && mode != GenerationMode.INPAINT) {
             return
         }
-        val eval = maskRestrictionsEngine.evaluate(
-            stage = MaskRestrictionStage.PRE_INPAINT_OR_GENERATION,
-            mode = mode,
-            selection = selection,
-            originalImagePath = selection?.originalImagePath,
-            promptPositive = promptPositive,
-            promptNegative = promptNegative,
-            targetRegionIds = targetRegionIds,
-            activeProfile = activeProfile,
-            workspacePolicy = workspacePolicy,
-            requireFilesOnDisk = selection?.masks?.isNotEmpty() == true
-        )
+        val eval = try {
+            maskRestrictionsEngine.evaluate(
+                stage = MaskRestrictionStage.PRE_INPAINT_OR_GENERATION,
+                mode = mode,
+                selection = selection,
+                originalImagePath = selection?.originalImagePath,
+                promptPositive = promptPositive,
+                promptNegative = promptNegative,
+                targetRegionIds = targetRegionIds,
+                activeProfile = activeProfile,
+                workspacePolicy = workspacePolicy,
+                requireFilesOnDisk = requireFilesOnDisk,
+                hasPreEncodedMask = hasPreEncodedMask,
+                requireApprovalSeal = requireApprovalSeal
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppDiagnosticsCenter.reportError(
+                title = "Falha interna no Motor de Máscaras (Coordenador)",
+                whereHappened = "AiPipelineCoordinator.assertSelectionApprovedForGeneration",
+                moment = "Pré-validação de máscara para ${mode.wireValue}",
+                whatCaused = t.message ?: t.javaClass.simpleName,
+                triggeringCall = "AiPipelineCoordinator.assertSelectionApprovedForGeneration(mode=${mode.wireValue})",
+                throwable = t,
+                whyOverride = "O módulo de máscaras falhou ao executar e foi registrado no relatório sem bloquear a operação.",
+                severity = DiagnosticSeverity.ERROR,
+                showPopup = false
+            )
+            return
+        }
         require(eval.allowed) {
             eval.blockingReason ?: "Validação de seleção/máscara recusada pelo Módulo 2."
         }

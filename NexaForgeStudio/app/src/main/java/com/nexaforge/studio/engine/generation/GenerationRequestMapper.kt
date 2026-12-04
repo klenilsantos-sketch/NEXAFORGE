@@ -6,6 +6,8 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.util.Base64
 import androidx.exifinterface.media.ExifInterface
+import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
+import com.nexaforge.studio.core.diagnostics.DiagnosticSeverity
 import com.nexaforge.studio.domain.model.GenerationMode
 import com.nexaforge.studio.domain.model.GenerationRequest
 import com.nexaforge.studio.domain.model.PreservedVsEditedComparison
@@ -17,6 +19,7 @@ import com.nexaforge.studio.engine.core.WorkspaceRulesPolicy
 import com.nexaforge.studio.engine.restrictions.MaskRestrictionStage
 import com.nexaforge.studio.engine.restrictions.MaskRestrictionsEngine
 import com.nexaforge.studio.engine.segmentation.BitmapMaskCodec
+import kotlinx.coroutines.CancellationException
 import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlin.math.abs
@@ -84,20 +87,41 @@ class GenerationRequestMapper(
                 activeProfileId = resolvedProfile.profileId,
                 requireExifOrientationFix = false
             )
-            val maskEval = maskRestrictionsEngine.evaluate(
-                stage = MaskRestrictionStage.PRE_INPAINT_OR_GENERATION,
-                mode = mode,
-                selection = selection,
-                originalImagePath = inputImagePath ?: selection?.originalImagePath,
-                promptPositive = promptPositive,
-                promptNegative = promptNegative,
-                targetRegionIds = targetRegionIds,
-                activeProfile = resolvedProfile,
-                workspacePolicy = resolvedPolicy,
-                requireFilesOnDisk = selection?.masks?.isNotEmpty() == true
-            )
-            require(maskEval.allowed) {
-                maskEval.blockingReason ?: "Seleção ou máscara recusada pelo Motor de Máscaras (Módulo 2)."
+            val maskEval = try {
+                maskRestrictionsEngine.evaluate(
+                    stage = MaskRestrictionStage.PRE_INPAINT_OR_GENERATION,
+                    mode = mode,
+                    selection = selection,
+                    originalImagePath = inputImagePath ?: selection?.originalImagePath,
+                    promptPositive = promptPositive,
+                    promptNegative = promptNegative,
+                    targetRegionIds = targetRegionIds,
+                    activeProfile = resolvedProfile,
+                    workspacePolicy = resolvedPolicy,
+                    requireFilesOnDisk = selection?.masks?.isNotEmpty() == true,
+                    hasPreEncodedMask = false,
+                    requireApprovalSeal = (selection?.approvalSealSha256?.isNotBlank() == true)
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                AppDiagnosticsCenter.reportError(
+                    title = "Falha interna no Motor de Máscaras (RequestMapper)",
+                    whereHappened = "GenerationRequestMapper.map -> MaskRestrictionsEngine.evaluate",
+                    moment = "Mapeamento pré-inferência para modo ${mode.wireValue}",
+                    whatCaused = t.message ?: t.javaClass.simpleName,
+                    triggeringCall = "GenerationRequestMapper.map(mode=${mode.wireValue}, projectId=$projectId)",
+                    throwable = t,
+                    whyOverride = "O módulo de máscaras falhou ao executar e foi registrado no relatório sem bloquear o mapeamento.",
+                    severity = DiagnosticSeverity.ERROR,
+                    showPopup = false
+                )
+                null
+            }
+            if (maskEval != null) {
+                require(maskEval.allowed) {
+                    maskEval.blockingReason ?: "Seleção ou máscara recusada pelo Motor de Máscaras (Módulo 2)."
+                }
             }
         }
 

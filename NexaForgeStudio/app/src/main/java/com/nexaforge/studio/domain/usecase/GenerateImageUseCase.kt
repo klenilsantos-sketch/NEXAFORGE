@@ -26,10 +26,20 @@ class GenerateImageUseCase(
         generator = generator
     )
 ) {
+    /**
+     * Para que serve: executa geração ou 2ª passagem passando obrigatoriamente pelos Módulos 1 e 2 no Motor Central.
+     */
     suspend fun execute(
         input: GenerationRequest,
-        onProgress: (GenerationProgress) -> Unit = {}
-    ): GenerationResult = motorCentral.executeGeneration(input, onProgress)
+        onProgress: (GenerationProgress) -> Unit = {},
+        isSecondAiPass: Boolean = false,
+        contextNote: String = ""
+    ): GenerationResult = motorCentral.executeGeneration(
+        input = input,
+        onProgress = onProgress,
+        isSecondAiPass = isSecondAiPass,
+        contextNote = contextNote
+    )
 
     suspend fun inspectBackendLimits(): BackendParameterLimits =
         motorCentral.inspectBackendLimits()

@@ -288,6 +288,8 @@ class RestrictionsAccessGuard(
             "Acesso negado: usuário ou senha incorretos. Tente novamente."
 
         val CENTRAL_RESTRICTIONS_PATHS: Set<String> = setOf(
+            "app/src/main/java/com/nexaforge/studio/engine/restrictions/GenerationRestrictionsEngine.kt",
+            "app/src/main/java/com/nexaforge/studio/engine/restrictions/MaskRestrictionsEngine.kt",
             "app/src/main/java/com/nexaforge/studio/engine/core/MotorCentralGeracaoEdicao.kt",
             "rules/nexaforge_rules.json",
             "rules/safeguards_core.json"

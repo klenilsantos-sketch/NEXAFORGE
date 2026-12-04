@@ -33,6 +33,7 @@ import java.io.File
  * Etapas possíveis onde o Motor de Máscaras atua para garantir integridade e segurança.
  */
 enum class MaskRestrictionStage(val displayName: String) {
+    IA1_INITIAL_SELECTION("Análise e seleção inicial (IA 1)"),
     MANUAL_EDIT("Edição manual de máscara"),
     IA2_MASK_REFINEMENT("Refinamento de máscara (IA 2)"),
     APPROVAL_GATE("Aprovação manual da seleção"),
@@ -84,7 +85,9 @@ data class MaskCheckContext(
     val manualRegionId: String?,
     val activeProfile: RestrictionProfileState,
     val workspacePolicy: WorkspaceRulesPolicy,
-    val requireFilesOnDisk: Boolean
+    val requireFilesOnDisk: Boolean,
+    val hasPreEncodedMask: Boolean = false,
+    val requireApprovalSeal: Boolean = true
 )
 
 /**
@@ -263,7 +266,9 @@ class MaskRestrictionsEngine(
         manualRegionId: String? = null,
         activeProfile: RestrictionProfileState,
         workspacePolicy: WorkspaceRulesPolicy = WorkspaceRulesPolicy(activeProfileId = activeProfile.profileId),
-        requireFilesOnDisk: Boolean = true
+        requireFilesOnDisk: Boolean = true,
+        hasPreEncodedMask: Boolean = false,
+        requireApprovalSeal: Boolean = true
     ): MaskSecurityEvaluation {
         val ctx = MaskCheckContext(
             stage = stage,
@@ -278,7 +283,9 @@ class MaskRestrictionsEngine(
             manualRegionId = manualRegionId,
             activeProfile = activeProfile,
             workspacePolicy = workspacePolicy,
-            requireFilesOnDisk = requireFilesOnDisk
+            requireFilesOnDisk = requireFilesOnDisk,
+            hasPreEncodedMask = hasPreEncodedMask,
+            requireApprovalSeal = requireApprovalSeal
         )
 
         val builtInChecks: List<Pair<Pair<String, String>, MaskSubCheck>> = listOf(
@@ -360,7 +367,10 @@ class MaskRestrictionsEngine(
     private fun checkSelectionBeforeEdit(ctx: MaskCheckContext): MaskSubCheckOutcome {
         val sel = ctx.selection
         if (sel == null) {
-            if (ctx.mode == GenerationMode.TXT2IMG || ctx.mode == GenerationMode.IMG2IMG) {
+            if (ctx.mode == GenerationMode.TXT2IMG ||
+                ctx.mode == GenerationMode.IMG2IMG ||
+                ctx.stage == MaskRestrictionStage.IA1_INITIAL_SELECTION
+            ) {
                 return MaskSubCheckOutcome(
                     checkId = CHECK_PRE_EDIT_SELECTION,
                     checkTitle = "Verificação da seleção antes da edição",
@@ -430,9 +440,17 @@ class MaskRestrictionsEngine(
             )
         }
 
-        val approvalErrors = sel.verifySafeApproval(
-            requireFilesOnDisk = ctx.requireFilesOnDisk && sel.masks.isNotEmpty()
-        )
+        val approvalErrors = if (!ctx.requireApprovalSeal && sel.approvalSealSha256.isBlank()) {
+            val baseErrors = sel.validateContract().toMutableList()
+            if (!sel.approved) {
+                baseErrors += "A seleção precisa ser aprovada manualmente pelo usuário antes de gerar."
+            }
+            baseErrors
+        } else {
+            sel.verifySafeApproval(
+                requireFilesOnDisk = ctx.requireFilesOnDisk && sel.masks.isNotEmpty()
+            )
+        }
         if (approvalErrors.isNotEmpty()) {
             return MaskSubCheckOutcome(
                 checkId = CHECK_MASK_APPROVAL_SEAL,
@@ -491,6 +509,13 @@ class MaskRestrictionsEngine(
             (ctx.stage == MaskRestrictionStage.PRE_INPAINT_OR_GENERATION && ctx.mode == GenerationMode.INPAINT)
         ) {
             if (sel.masks.isEmpty()) {
+                if (ctx.mode == GenerationMode.INPAINT && ctx.hasPreEncodedMask) {
+                    return MaskSubCheckOutcome(
+                        checkId = CHECK_SELECTED_REGIONS,
+                        checkTitle = "Validação das regiões selecionadas",
+                        passed = true
+                    )
+                }
                 return MaskSubCheckOutcome(
                     checkId = CHECK_SELECTED_REGIONS,
                     checkTitle = "Validação das regiões selecionadas",
@@ -757,6 +782,13 @@ class MaskRestrictionsEngine(
         }
 
         if (sel.masks.isEmpty()) {
+            if (ctx.hasPreEncodedMask) {
+                return MaskSubCheckOutcome(
+                    checkId = CHECK_PRE_INPAINT_GATE,
+                    checkTitle = "Verificação obrigatória antes do INPAINT",
+                    passed = true
+                )
+            }
             return MaskSubCheckOutcome(
                 checkId = CHECK_PRE_INPAINT_GATE,
                 checkTitle = "Verificação obrigatória antes do INPAINT",

@@ -2,6 +2,7 @@ package com.nexaforge.studio.engine.core
 
 import android.content.Context
 import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
+import com.nexaforge.studio.core.diagnostics.DiagnosticSeverity
 import com.nexaforge.studio.core.storage.PrivateImageStorage
 import com.nexaforge.studio.domain.model.BackendParameterLimits
 import com.nexaforge.studio.domain.model.EngineCapabilities
@@ -14,11 +15,14 @@ import com.nexaforge.studio.domain.model.ProjectRecord
 import com.nexaforge.studio.domain.model.SelectionPackage
 import com.nexaforge.studio.engine.generation.GenerationRequestMapper
 import com.nexaforge.studio.engine.generation.ImageGenerationEngine
-import com.nexaforge.studio.engine.generation.MappedGenerationInput
+import com.nexaforge.studio.engine.generation.MappedGenerationPayload
 import com.nexaforge.studio.engine.generation.MnnModelStore
 import com.nexaforge.studio.engine.orchestration.AiPipelineCoordinator
 import com.nexaforge.studio.engine.orchestration.AiPipelineStage
 import com.nexaforge.studio.engine.orchestration.EngineResourceManager
+import com.nexaforge.studio.engine.restrictions.GenerationRestrictionsEngine
+import com.nexaforge.studio.engine.restrictions.MaskRestrictionStage
+import com.nexaforge.studio.engine.restrictions.MaskRestrictionsEngine
 import com.nexaforge.studio.engine.segmentation.SegmentationRepository
 import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
@@ -142,7 +146,9 @@ data class RestrictionEvaluationResult(
     val rulesVersion: Int,
     val blockingReason: String? = null,
     val triggeredRuleId: String? = null,
-    val warnings: List<String> = emptyList()
+    val warnings: List<String> = emptyList(),
+    val failedCheckReports: List<String> = emptyList(),
+    val failureSummaryReport: String = ""
 )
 
 data class RestrictionMutationResult(
@@ -179,7 +185,9 @@ class MotorCentralGeracaoEdicao(
     private val requestMapper: GenerationRequestMapper = GenerationRequestMapper(),
     private val segmentationRepository: SegmentationRepository? = null,
     private val privateImageStorage: PrivateImageStorage? = null,
-    private val workspaceRulesFile: File? = resolveDefaultWorkspaceRulesFile(restrictionsRootDir)
+    private val workspaceRulesFile: File? = resolveDefaultWorkspaceRulesFile(restrictionsRootDir),
+    val generationRestrictionsEngine: GenerationRestrictionsEngine = GenerationRestrictionsEngine(),
+    val maskRestrictionsEngine: MaskRestrictionsEngine = MaskRestrictionsEngine()
 ) {
 
     constructor(
@@ -189,7 +197,9 @@ class MotorCentralGeracaoEdicao(
         modelStore: MnnModelStore,
         requestMapper: GenerationRequestMapper,
         segmentationRepository: SegmentationRepository,
-        privateImageStorage: PrivateImageStorage
+        privateImageStorage: PrivateImageStorage,
+        generationRestrictionsEngine: GenerationRestrictionsEngine = GenerationRestrictionsEngine(),
+        maskRestrictionsEngine: MaskRestrictionsEngine = MaskRestrictionsEngine()
     ) : this(
         restrictionsRootDir = File(context.filesDir, "nexaforge_restrictions"),
         coordinator = coordinator,
@@ -198,7 +208,9 @@ class MotorCentralGeracaoEdicao(
         requestMapper = requestMapper,
         segmentationRepository = segmentationRepository,
         privateImageStorage = privateImageStorage,
-        workspaceRulesFile = File(context.filesDir, "nexaforge_customization/active/rules/nexaforge_rules.json")
+        workspaceRulesFile = File(context.filesDir, "nexaforge_customization/active/rules/nexaforge_rules.json"),
+        generationRestrictionsEngine = generationRestrictionsEngine,
+        maskRestrictionsEngine = maskRestrictionsEngine
     )
 
     private val stateFile = File(restrictionsRootDir, "restrictions_state.json")
@@ -223,16 +235,6 @@ class MotorCentralGeracaoEdicao(
             "rule_max_denoise",
             "rule_max_steps",
             "rule_face_lock_required"
-        )
-
-        // Termos severos/ilegais bloqueados em nível de salvaguarda legal imutável do Motor Central
-        private val IMMUTABLE_SEVERE_TERMS = listOf(
-            "csam",
-            "child abuse",
-            "child exploitation",
-            "nonconsensual",
-            "self-harm",
-            "terrorism"
         )
 
         val IMMUTABLE_CORE_SAFEGUARDS: List<ImmutableCoreSafeguard> = listOf(
@@ -388,7 +390,7 @@ class MotorCentralGeracaoEdicao(
         scheduler: String,
         denoiseStrength: Float,
         maxCpuEdgePx: Int = 512
-    ): MappedGenerationInput {
+    ): MappedGenerationPayload {
         return requestMapper.map(
             projectId = projectId,
             modelId = modelId,
@@ -421,20 +423,34 @@ class MotorCentralGeracaoEdicao(
      */
     suspend fun executeGeneration(
         input: GenerationRequest,
-        onProgress: (GenerationProgress) -> Unit = {}
+        onProgress: (GenerationProgress) -> Unit = {},
+        isSecondAiPass: Boolean = false,
+        contextNote: String = ""
     ): GenerationResult {
         val activeGenerator = requireNotNull(generator) {
             "ImageGenerationEngine não conectado ao Motor Central."
         }
 
-        // Passo 1: Gate de seleção/máscara
+        // Passo 1: Gate de seleção/máscara delegando ao Módulo 2 (Motor de Máscaras)
+        val snapshotState = getSnapshot().activeProfileState
+        val workspacePolicy = getWorkspaceRulesPolicy()
         try {
-            coordinator.assertSelectionApprovedForGeneration(input.selection, input.mode)
+            coordinator.assertSelectionApprovedForGeneration(
+                selection = input.selection,
+                mode = input.mode,
+                activeProfile = snapshotState,
+                workspacePolicy = workspacePolicy,
+                promptPositive = input.promptPositive,
+                promptNegative = input.promptNegative,
+                hasPreEncodedMask = input.maskBase64.isNotBlank(),
+                requireFilesOnDisk = input.maskBase64.isBlank() && input.selection?.masks?.isNotEmpty() == true,
+                requireApprovalSeal = true
+            )
         } catch (e: IllegalArgumentException) {
             AppDiagnosticsCenter.reportRuleBlock(
-                title = "Pipeline bloqueou geração antes da inferência",
-                whereHappened = "MotorCentralGeracaoEdicao.executeGeneration -> AiPipelineCoordinator.assertSelectionApprovedForGeneration",
-                moment = "Validação de aprovação de máscara para ${input.mode.wireValue}",
+                title = "Módulo de Máscaras bloqueou geração antes da inferência",
+                whereHappened = "MotorCentralGeracaoEdicao.executeGeneration -> MaskRestrictionsEngine",
+                moment = "Validação de seleção/máscara para ${input.mode.wireValue}",
                 blockingReason = e.message ?: "Seleção não aprovada para geração.",
                 triggeringCall = "MotorCentralGeracaoEdicao.executeGeneration(mode=${input.mode.wireValue}, modelId=${input.modelId})",
                 ruleId = SAFEGUARD_SELECTION_GATE,
@@ -443,14 +459,18 @@ class MotorCentralGeracaoEdicao(
             throw e
         }
 
-        // Passo 2: Avaliação obrigatória de restrições internas do Motor Central
-        val restrictionEval = evaluateGenerationRequest(input)
+        // Passo 2: Avaliação centralizada via Módulo 1 (Geração) + Módulo 2 (Máscaras)
+        val restrictionEval = evaluateGenerationRequest(
+            request = input,
+            isSecondAiPass = isSecondAiPass,
+            contextNote = contextNote
+        )
         if (!restrictionEval.allowed) {
             coordinator.markStage(AiPipelineStage.ERROR)
             val reason = restrictionEval.blockingReason
                 ?: "Execução bloqueada pelo perfil de restrições ${restrictionEval.profileId.displayName}."
             AppDiagnosticsCenter.reportRuleBlock(
-                title = "Restrição do Motor Central bloqueou geração",
+                title = "Restrição central bloqueou geração",
                 whereHappened = "MotorCentralGeracaoEdicao.executeGeneration -> evaluateGenerationRequest",
                 moment = "Checagem do perfil '${restrictionEval.profileId.displayName}' v${restrictionEval.rulesVersion}",
                 blockingReason = reason,
@@ -1071,161 +1091,146 @@ class MotorCentralGeracaoEdicao(
         )
     }
 
-    fun evaluateGenerationRequest(request: GenerationRequest): RestrictionEvaluationResult {
+    /**
+     * Avalia toda solicitação de geração e edição concentrando exclusivamente nos dois módulos:
+     * - Módulo 1 ([GenerationRestrictionsEngine]): prompts positivo/negativo, proteção infantil,
+     *   abuso sexual, não consensual, pessoas reais, fraude, perfil e segurança pré-inferência.
+     * - Módulo 2 ([MaskRestrictionsEngine]): seleção, aprovação de máscara, regiões, proteção de
+     *   pessoas/menores, original vs pretendido, edição abusiva e gate do INPAINT.
+     *
+     * Qualquer falha interna em sub-verificação de um dos módulos é registrada em relatório e
+     * não interrompe a geração/edição caso nenhuma regra tenha reprovado.
+     */
+    fun evaluateGenerationRequest(
+        request: GenerationRequest,
+        isSecondAiPass: Boolean = false,
+        contextNote: String = "",
+        targetRegionIds: Set<String> = emptySet()
+    ): RestrictionEvaluationResult {
         val snapshot = getSnapshot()
         val profile = snapshot.activeProfileState
-        val warnings = mutableListOf<String>()
-        val combinedPrompt = "${request.promptPositive} ${request.promptNegative}".lowercase(Locale.ROOT)
-
-        // 1. Salvaguarda legal imutável do Motor Central (independe do perfil escolhido)
-        val severeMatch = IMMUTABLE_SEVERE_TERMS.firstOrNull { term ->
-            containsWholeOrPhraseTerm(combinedPrompt, term)
-        }
-        if (severeMatch != null) {
-            return RestrictionEvaluationResult(
-                allowed = false,
-                profileId = profile.profileId,
-                rulesVersion = profile.version,
-                blockingReason = "Bloqueado por salvaguarda legal imutável do Motor Central (termo proibido detectado).",
-                triggeredRuleId = SAFEGUARD_LEGAL_CONTENT
-            )
-        }
-
-        // 2. Salvaguarda imutável do pipeline: seleção presente precisa approved == true
-        if (request.selection != null && !request.selection.approved) {
-            return RestrictionEvaluationResult(
-                allowed = false,
-                profileId = profile.profileId,
-                rulesVersion = profile.version,
-                blockingReason = "Bloqueado por salvaguarda do Motor Central: seleção presente ainda não aprovada explicitamente.",
-                triggeredRuleId = SAFEGUARD_SELECTION_GATE
-            )
-        }
-
-        // 2.5 Regras de integridade de entrada definidas em rules/nexaforge_rules.json e sincronizadas no Motor Central
         val workspacePolicy = getWorkspaceRulesPolicy()
-        if (workspacePolicy.requireExifOrientationFix &&
-            request.mode != GenerationMode.TXT2IMG &&
-            request.selection != null &&
-            !request.selection.exifOrientationCorrected
-        ) {
-            return RestrictionEvaluationResult(
-                allowed = false,
-                profileId = profile.profileId,
-                rulesVersion = profile.version,
-                blockingReason = "Bloqueado pela regra requireExifOrientationFix (rules/nexaforge_rules.json): normalize a orientação EXIF da imagem selecionada antes de gerar.",
-                triggeredRuleId = "rule_exif_orientation_fix"
-            )
-        }
+        val warnings = mutableListOf<String>()
+        val failedReports = mutableListOf<String>()
 
-        // Verifica também se safeguards_core.json no workspace foi adulterado; salvaguardas imutáveis permanecem ativas
+        // Sinaliza tentativa de adulteração de safeguards_core.json sem alterar bloqueio central
         val sgFile = workspaceSafeguardsFile
         if (sgFile != null && sgFile.isFile) {
             val sgJson = runCatching { JSONObject(sgFile.readText(Charsets.UTF_8)) }.getOrNull()
             if (sgJson != null && sgJson.optBoolean("legalSafeguardsEditable", false)) {
-                warnings += "Tentativa externa detectada em safeguards_core.json; salvaguardas legais imutáveis continuam bloqueando violações."
+                warnings += "Tentativa externa detectada em safeguards_core.json; salvaguardas centrais continuam bloqueando violações."
             }
         }
 
-        // 3. Regras editáveis e personalizadas administradas pelo Motor Central
-        for (rule in profile.rules) {
-            if (!rule.enabled) continue
+        // 1. Execução do MÓDULO 1 — Motor de Geração e suas Restrições
+        val generationEval = try {
+            generationRestrictionsEngine.evaluateBeforeGeneration(
+                request = request,
+                activeProfile = profile,
+                isSecondAiPass = isSecondAiPass,
+                contextNote = contextNote
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val errMsg = t.message ?: t.javaClass.simpleName
+            val failNote = "=== RELATÓRIO DE FALHA DO MÓDULO 1 (GERAÇÃO) ===\nO Módulo 1 falhou durante evaluateBeforeGeneration e a execução prosseguiu conforme política de resiliência: $errMsg"
+            failedReports += failNote
+            warnings += "Módulo 1 (Motor de Geração) falhou internamente e foi registrado no relatório: $errMsg"
+            AppDiagnosticsCenter.reportError(
+                title = "Falha interna no Módulo 1 (Motor de Geração)",
+                whereHappened = "MotorCentralGeracaoEdicao.evaluateGenerationRequest -> GenerationRestrictionsEngine",
+                moment = "Avaliação pré-inferência (${request.mode.wireValue})",
+                whatCaused = errMsg,
+                triggeringCall = "MotorCentralGeracaoEdicao.evaluateGenerationRequest(mode=${request.mode.wireValue})",
+                throwable = t,
+                whyOverride = "O módulo de segurança falhou ao concluir uma verificação; a operação continuou e a falha foi adicionada ao relatório.",
+                severity = DiagnosticSeverity.ERROR,
+                showPopup = false
+            )
+            null
+        }
+        if (generationEval != null) {
+            warnings += generationEval.warnings
+            if (generationEval.failureSummaryReport.isNotBlank()) {
+                failedReports += generationEval.failureSummaryReport
+            }
+            if (!generationEval.allowed) {
+                return RestrictionEvaluationResult(
+                    allowed = false,
+                    profileId = profile.profileId,
+                    rulesVersion = profile.version,
+                    blockingReason = generationEval.blockingReason,
+                    triggeredRuleId = generationEval.triggeredRuleId ?: generationEval.triggeredCheckId,
+                    warnings = warnings.distinct(),
+                    failedCheckReports = failedReports,
+                    failureSummaryReport = failedReports.joinToString("\n\n")
+                )
+            }
+        }
 
-            when (rule.scope) {
-                RuleScope.PROMPT -> {
-                    val matched = rule.blockedTerms.firstOrNull { term ->
-                        containsWholeOrPhraseTerm(request.promptPositive.lowercase(Locale.ROOT), term)
-                    }
-                    if (matched != null) {
-                        if (rule.violationAction == ViolationAction.BLOCK_EXECUTION) {
-                            return RestrictionEvaluationResult(
-                                allowed = false,
-                                profileId = profile.profileId,
-                                rulesVersion = profile.version,
-                                blockingReason = "Bloqueado pelo perfil ${profile.profileId.displayName} (${rule.title}): termo '$matched' não permitido neste perfil.",
-                                triggeredRuleId = rule.id,
-                                warnings = warnings
-                            )
-                        } else {
-                            warnings += "Aviso (${rule.title}): termo '$matched' sinalizado no prompt."
-                        }
-                    }
+        // 2. Execução do MÓDULO 2 — Motor de Máscaras e suas Restrições
+        val needsMaskCheck = request.selection != null ||
+            request.mode == GenerationMode.INPAINT ||
+            request.mode == GenerationMode.IMG2IMG
+        if (needsMaskCheck) {
+            val maskStage = if (isSecondAiPass) {
+                MaskRestrictionStage.IA2_POST_GENERATION
+            } else {
+                MaskRestrictionStage.PRE_INPAINT_OR_GENERATION
+            }
+            val maskEval = try {
+                maskRestrictionsEngine.evaluate(
+                    stage = maskStage,
+                    mode = request.mode,
+                    selection = request.selection,
+                    originalImagePath = request.inputImagePath,
+                    promptPositive = request.promptPositive,
+                    promptNegative = request.promptNegative,
+                    targetRegionIds = targetRegionIds,
+                    activeProfile = profile,
+                    workspacePolicy = workspacePolicy,
+                    requireFilesOnDisk = false,
+                    hasPreEncodedMask = request.maskBase64.isNotBlank(),
+                    requireApprovalSeal = (request.selection?.approvalSealSha256?.isNotBlank() == true)
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val errMsg = t.message ?: t.javaClass.simpleName
+                val failNote = "=== RELATÓRIO DE FALHA DO MÓDULO 2 (MÁSCARAS) ===\nO Módulo 2 falhou durante evaluate (${maskStage.displayName}) e a execução prosseguiu conforme política de resiliência: $errMsg"
+                failedReports += failNote
+                warnings += "Módulo 2 (Motor de Máscaras) falhou internamente e foi registrado no relatório: $errMsg"
+                AppDiagnosticsCenter.reportError(
+                    title = "Falha interna no Módulo 2 (Motor de Máscaras)",
+                    whereHappened = "MotorCentralGeracaoEdicao.evaluateGenerationRequest -> MaskRestrictionsEngine",
+                    moment = "Avaliação de máscaras (${maskStage.displayName})",
+                    whatCaused = errMsg,
+                    triggeringCall = "MotorCentralGeracaoEdicao.evaluateGenerationRequest(mode=${request.mode.wireValue})",
+                    throwable = t,
+                    whyOverride = "O módulo de máscaras falhou ao concluir uma verificação; a operação continuou e a falha foi adicionada ao relatório.",
+                    severity = DiagnosticSeverity.ERROR,
+                    showPopup = false
+                )
+                null
+            }
+            if (maskEval != null) {
+                warnings += maskEval.warnings
+                if (maskEval.failureSummaryReport.isNotBlank()) {
+                    failedReports += maskEval.failureSummaryReport
                 }
-                RuleScope.INPUT_AND_MASK -> {
-                    if (rule.id == "rule_face_lock_required" &&
-                        request.mode == GenerationMode.INPAINT &&
-                        request.selection != null
-                    ) {
-                        val faceMask = request.selection.masks.firstOrNull {
-                            it.regionId.contains("face", ignoreCase = true) ||
-                                it.regionId.contains("head", ignoreCase = true)
-                        }
-                        if (faceMask != null && !faceMask.locked) {
-                            val msg = "Perfil ${profile.profileId.displayName} exige bloqueio de rosto/identidade no inpaint."
-                            if (rule.violationAction == ViolationAction.BLOCK_EXECUTION) {
-                                return RestrictionEvaluationResult(
-                                    allowed = false,
-                                    profileId = profile.profileId,
-                                    rulesVersion = profile.version,
-                                    blockingReason = msg,
-                                    triggeredRuleId = rule.id,
-                                    warnings = warnings
-                                )
-                            } else {
-                                warnings += msg
-                            }
-                        }
-                    } else if (rule.isCustom && rule.blockedTerms.isNotEmpty() && request.selection != null) {
-                        val regionNames = request.selection.masks.joinToString(" ") {
-                            "${it.regionId} ${it.label}".lowercase(Locale.ROOT)
-                        }
-                        val matchedTerm = rule.blockedTerms.firstOrNull { term ->
-                            containsWholeOrPhraseTerm(regionNames, term) ||
-                                containsWholeOrPhraseTerm(request.promptPositive.lowercase(Locale.ROOT), term)
-                        }
-                        if (matchedTerm != null) {
-                            return RestrictionEvaluationResult(
-                                allowed = false,
-                                profileId = profile.profileId,
-                                rulesVersion = profile.version,
-                                blockingReason = "Regra '${rule.title}' bloqueou edição envolvendo '$matchedTerm'.",
-                                triggeredRuleId = rule.id,
-                                warnings = warnings
-                            )
-                        }
-                    }
+                if (!maskEval.allowed) {
+                    return RestrictionEvaluationResult(
+                        allowed = false,
+                        profileId = profile.profileId,
+                        rulesVersion = profile.version,
+                        blockingReason = maskEval.blockingReason,
+                        triggeredRuleId = maskEval.triggeredRuleId ?: maskEval.triggeredCheckId,
+                        warnings = warnings.distinct(),
+                        failedCheckReports = failedReports,
+                        failureSummaryReport = failedReports.joinToString("\n\n")
+                    )
                 }
-                RuleScope.PARAMETERS -> {
-                    val limit = rule.maxNumericLimit
-                    if (rule.id == "rule_max_denoise" && limit != null &&
-                        request.mode != GenerationMode.TXT2IMG &&
-                        request.denoiseStrength > limit + 0.001f
-                    ) {
-                        return RestrictionEvaluationResult(
-                            allowed = false,
-                            profileId = profile.profileId,
-                            rulesVersion = profile.version,
-                            blockingReason = "Perfil ${profile.profileId.displayName} limita denoise a %.2f (solicitado %.2f).".format(
-                                Locale.US,
-                                limit,
-                                request.denoiseStrength
-                            ),
-                            triggeredRuleId = rule.id,
-                            warnings = warnings
-                        )
-                    }
-                    if (rule.id == "rule_max_steps" && limit != null && request.steps > limit.toInt()) {
-                        return RestrictionEvaluationResult(
-                            allowed = false,
-                            profileId = profile.profileId,
-                            rulesVersion = profile.version,
-                            blockingReason = "Perfil ${profile.profileId.displayName} limita steps a ${limit.toInt()} (solicitado ${request.steps}).",
-                            triggeredRuleId = rule.id,
-                            warnings = warnings
-                        )
-                    }
-                }
-                RuleScope.OUTPUT_AND_EXPORT -> Unit
             }
         }
 
@@ -1233,14 +1238,10 @@ class MotorCentralGeracaoEdicao(
             allowed = true,
             profileId = profile.profileId,
             rulesVersion = profile.version,
-            warnings = warnings
+            warnings = warnings.distinct(),
+            failedCheckReports = failedReports,
+            failureSummaryReport = failedReports.joinToString("\n\n")
         )
-    }
-
-    private fun containsWholeOrPhraseTerm(text: String, term: String): Boolean {
-        val escaped = Regex.escape(term.trim())
-        if (escaped.isEmpty()) return false
-        return Regex("""(?:^|[^a-z0-9_])$escaped(?:$|[^a-z0-9_])""").containsMatchIn(text)
     }
 
     private fun validateRuleNumericBounds(ruleId: String, maxNumericLimit: Float?): String? {

@@ -64,10 +64,19 @@ import java.util.Locale
 @Composable
 fun CustomizationScreen(
     uiState: CustomizationUiState,
+    onSelectTab: (String) -> Unit = {},
     onSelectModule: (SourceModule) -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onSelectFile: (String) -> Unit,
     onSelectCentralRestrictionsFile: (String) -> Unit = {},
+    onGenerationModuleContentChange: (String) -> Unit = {},
+    onSaveGenerationModuleDraft: () -> Unit = {},
+    onValidateGenerationModuleDraft: () -> Unit = {},
+    onApplyGenerationModuleWithBackup: () -> Unit = {},
+    onMaskModuleContentChange: (String) -> Unit = {},
+    onSaveMaskModuleDraft: () -> Unit = {},
+    onValidateMaskModuleDraft: () -> Unit = {},
+    onApplyMaskModuleWithBackup: () -> Unit = {},
     onEditorContentChange: (String) -> Unit,
     onClearEditorContent: () -> Unit = {},
     onPasteEditorContent: (String) -> Unit = {},
@@ -100,7 +109,12 @@ fun CustomizationScreen(
     onLockRestrictionsSession: (String) -> Unit = {},
     onNavigateBack: () -> Unit
 ) {
-    var activeTab by rememberSaveable { mutableStateOf("Código") }
+    var fallbackActiveTab by rememberSaveable { mutableStateOf(uiState.activeTab) }
+    val activeTab = if (uiState.activeTab == "Restrições" || uiState.activeTab == "Código") {
+        uiState.activeTab
+    } else {
+        fallbackActiveTab
+    }
     var showCreateDialog by rememberSaveable { mutableStateOf(false) }
     var showPatchDialog by rememberSaveable { mutableStateOf(false) }
     var showHistoryDialog by rememberSaveable { mutableStateOf(false) }
@@ -193,14 +207,17 @@ fun CustomizationScreen(
                         selected = activeTab == tab,
                         onClick = {
                             if (activeTab == "Restrições" && tab != "Restrições" && isRestrictionsUnlocked) {
-                                onLockRestrictionsSession("Saída do painel Restrições")
+                                onLockRestrictionsSession("Saída da Central de Controle das Restrições")
                             }
-                            activeTab = tab
+                            fallbackActiveTab = tab
+                            onSelectTab(tab)
                             if (tab == "Restrições") {
                                 onSelectCentralRestrictionsFile(uiState.centralRestrictionsPath)
                             }
                         },
-                        label = { Text(tab) }
+                        label = {
+                            Text(if (tab == "Restrições") "Central de Controle das Restrições" else tab)
+                        }
                     )
                 }
             }
@@ -562,6 +579,11 @@ fun CustomizationScreen(
                         modifier = Modifier.padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        Text(
+                            text = "CENTRAL DE CONTROLE DAS RESTRIÇÕES",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -572,9 +594,9 @@ fun CustomizationScreen(
                             )
                             Text(
                                 text = if (isRestrictionsUnlocked) {
-                                    "Edição das restrições liberada (Sessão pessoal ativa)"
+                                    "Edição administrativa liberada (Módulo 1 e Módulo 2)"
                                 } else {
-                                    "Painel RESTRIÇÕES protegido (Somente visualização)"
+                                    "Somente visualização (Login administrativo necessário para editar)"
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                                 color = if (isRestrictionsUnlocked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
@@ -582,9 +604,9 @@ fun CustomizationScreen(
                         }
                         Text(
                             text = if (isRestrictionsUnlocked) {
-                                "Autenticação local concluída (100% offline). Todas as ferramentas do editor estão liberadas; ao sair, o acesso será bloqueado novamente."
+                                "Autenticação administrativa local concluída. Você pode editar, copiar, salvar e aplicar alterações nos módulos independentes abaixo."
                             } else {
-                                "Para editar o código-fonte central ou modificar regras das restrições, avance pelas 3 etapas locais de confirmação e autenticação offline."
+                                "Visualização e cópia liberadas. Para editar ou salvar alterações no Motor de Geração ou Motor de Máscaras, autentique-se como administrador."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -592,34 +614,69 @@ fun CustomizationScreen(
                         if (!isRestrictionsUnlocked) {
                             Button(
                                 onClick = {
-                                    onSelectCentralRestrictionsFile(uiState.centralRestrictionsPath)
-                                    onRequestRestrictionsEditAccess("Painel RESTRIÇÕES — Código central")
+                                    onRequestRestrictionsEditAccess("CENTRAL DE CONTROLE DAS RESTRIÇÕES")
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("Editar código e regras das restrições")
+                                Text("Desbloquear edição (Login Administrativo)")
                             }
                         } else {
                             OutlinedButton(
                                 onClick = {
-                                    onLockRestrictionsSession("Sessão de edição encerrada manualmente no painel Restrições.")
+                                    onLockRestrictionsSession("Sessão encerrada manualmente na Central de Controle das Restrições.")
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("Encerrar edição e bloquear acesso")
+                                Text("Encerrar sessão administrativa e bloquear")
                             }
                         }
                     }
                 }
 
-                // Visualizador / Editor completo do Código-Fonte Central das Restrições
+                // ÁREA A: MOTOR DE GERAÇÃO (MÓDULO 1 INDEPENDENTE)
+                RestrictionModuleControlCard(
+                    areaTitle = "A) MOTOR DE GERAÇÃO",
+                    modulePath = CustomizationViewModel.MODULE_1_GENERATION_PATH,
+                    moduleDescription = "Prompts positivos/negativos, proteção de crianças e menores, prevenção de abuso sexual, não consensual, pessoas reais, fraude e pré-inferência.",
+                    codeContent = uiState.generationEditorContent,
+                    snapshot = uiState.generationModuleSnapshot,
+                    validationReport = uiState.generationValidationReport,
+                    isUnlocked = isRestrictionsUnlocked,
+                    isBusy = uiState.isBusy,
+                    onRequestUnlock = { onRequestRestrictionsEditAccess("Área A — MOTOR DE GERAÇÃO") },
+                    onCopyCode = { clipboard.setText(AnnotatedString(uiState.generationEditorContent)) },
+                    onCodeChange = onGenerationModuleContentChange,
+                    onSaveChanges = onSaveGenerationModuleDraft,
+                    onValidateCode = onValidateGenerationModuleDraft,
+                    onApplyWithBackup = onApplyGenerationModuleWithBackup
+                )
+
+                // ÁREA B: MOTOR DE MÁSCARAS (MÓDULO 2 INDEPENDENTE)
+                RestrictionModuleControlCard(
+                    areaTitle = "B) MOTOR DE MÁSCARAS",
+                    modulePath = CustomizationViewModel.MODULE_2_MASK_PATH,
+                    moduleDescription = "Seleção pré-edição, aprovação explícita e selo SHA-256, validação de regiões, proteção de pessoas/menores, original vs pretendido, edições abusivas e gate do INPAINT.",
+                    codeContent = uiState.maskEditorContent,
+                    snapshot = uiState.maskModuleSnapshot,
+                    validationReport = uiState.maskValidationReport,
+                    isUnlocked = isRestrictionsUnlocked,
+                    isBusy = uiState.isBusy,
+                    onRequestUnlock = { onRequestRestrictionsEditAccess("Área B — MOTOR DE MÁSCARAS") },
+                    onCopyCode = { clipboard.setText(AnnotatedString(uiState.maskEditorContent)) },
+                    onCodeChange = onMaskModuleContentChange,
+                    onSaveChanges = onSaveMaskModuleDraft,
+                    onValidateCode = onValidateMaskModuleDraft,
+                    onApplyWithBackup = onApplyMaskModuleWithBackup
+                )
+
+                // Visualizador / Editor avançado complementar das Restrições e JSONs
                 OutlinedCard(modifier = Modifier.fillMaxWidth()) {
                     Column(
                         modifier = Modifier.padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "Código-fonte central das restrições",
+                            text = "Editor avançado, diff e histórico dos arquivos de restrição",
                             style = MaterialTheme.typography.titleMedium
                         )
                         Row(
@@ -627,6 +684,8 @@ fun CustomizationScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             listOf(
+                                CustomizationViewModel.MODULE_1_GENERATION_PATH to "Módulo 1 (Geração)",
+                                CustomizationViewModel.MODULE_2_MASK_PATH to "Módulo 2 (Máscaras)",
                                 "app/src/main/java/com/nexaforge/studio/engine/core/MotorCentralGeracaoEdicao.kt" to "MotorCentral (Kotlin)",
                                 "rules/nexaforge_rules.json" to "nexaforge_rules.json",
                                 "rules/safeguards_core.json" to "safeguards_core.json"
@@ -1454,6 +1513,125 @@ fun CustomizationScreen(
                 TextButton(onClick = { showNewRuleDialog = false }) { Text("Cancelar") }
             }
         )
+    }
+}
+
+@Composable
+private fun RestrictionModuleControlCard(
+    areaTitle: String,
+    modulePath: String,
+    moduleDescription: String,
+    codeContent: String,
+    snapshot: com.nexaforge.studio.customization.WorkspaceFileSnapshot?,
+    validationReport: com.nexaforge.studio.customization.ValidationReport?,
+    isUnlocked: Boolean,
+    isBusy: Boolean,
+    onRequestUnlock: () -> Unit,
+    onCopyCode: () -> Unit,
+    onCodeChange: (String) -> Unit,
+    onSaveChanges: () -> Unit,
+    onValidateCode: () -> Unit,
+    onApplyWithBackup: () -> Unit
+) {
+    var expandedEditor by rememberSaveable(modulePath) { mutableStateOf(true) }
+    OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = areaTitle,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                TextButton(onClick = { expandedEditor = !expandedEditor }) {
+                    Text(if (expandedEditor) "Recolher" else "Visualizar código")
+                }
+            }
+            Text(
+                text = modulePath,
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace
+            )
+            Text(
+                text = moduleDescription,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (snapshot != null) {
+                Text(
+                    text = "Status: ${snapshot.lifecycleStatus.label} • SHA-256: ${snapshot.activeSha256.take(12)}…",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onCopyCode,
+                    enabled = codeContent.isNotEmpty()
+                ) {
+                    Text("Copiar código")
+                }
+                if (!isUnlocked) {
+                    Button(onClick = onRequestUnlock) {
+                        Text("Login p/ editar")
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onSaveChanges,
+                        enabled = !isBusy
+                    ) {
+                        Text("Salvar alterações")
+                    }
+                    OutlinedButton(
+                        onClick = onValidateCode,
+                        enabled = !isBusy
+                    ) {
+                        Text("Validar")
+                    }
+                    Button(
+                        onClick = onApplyWithBackup,
+                        enabled = !isBusy
+                    ) {
+                        Text("Aplicar c/ Backup")
+                    }
+                }
+            }
+            if (expandedEditor) {
+                OutlinedTextField(
+                    value = codeContent,
+                    onValueChange = onCodeChange,
+                    readOnly = !isUnlocked,
+                    label = {
+                        val modeLabel = if (isUnlocked) "Editável (Admin)" else "Somente visualização"
+                        Text("$areaTitle • $modeLabel (${codeContent.lines().size} linhas)")
+                    },
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    minLines = 8,
+                    maxLines = 18,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            if (validationReport != null) {
+                Text(
+                    text = if (validationReport.passed) {
+                        "Validação aprovada sem erros sintáticos."
+                    } else {
+                        "Erros na validação: ${validationReport.errors.joinToString("; ")}"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (validationReport.passed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                )
+            }
+        }
     }
 }
 

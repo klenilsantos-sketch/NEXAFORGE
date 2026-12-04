@@ -1,9 +1,11 @@
 import 'dotenv/config';
-import express, { Request, Response } from 'express';
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import crypto from 'crypto';
 import path from 'path';
 import fs from 'fs';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
+import { transformSync } from 'esbuild';
 import {
   inspectLocalModelsStatus,
   MissingModelWeightsError,
@@ -11,12 +13,25 @@ import {
   runLocalNeuralMaskRefinement,
   runLocalNeuralSecondPass,
   runLocalNeuralSegmentation,
-} from './src/server/localOnnxEngine';
+} from './src/server/localOnnxEngine.ts';
+import type {
+  GenerationEvaluationInput,
+  GenerationSecurityEvaluation,
+} from './src/engine/restrictions/generationRestrictionsEngine.ts';
+import type {
+  MaskEvaluationInput,
+  MaskSecurityEvaluation,
+} from './src/engine/restrictions/maskRestrictionsEngine.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const STATE_FILE = path.resolve(__dirname, 'nexaforge_customization_state.json');
+const RESTRICTIONS_DIR = path.resolve(__dirname, 'src', 'engine', 'restrictions');
+const MODULE_1_REL_PATH = 'src/engine/restrictions/generationRestrictionsEngine.ts';
+const MODULE_2_REL_PATH = 'src/engine/restrictions/maskRestrictionsEngine.ts';
+const ADMIN_TOKEN_SECRET = crypto.randomBytes(32);
+const ADMIN_TOKEN_TTL_MS = 4 * 60 * 60 * 1000;
 
 interface CatalogSeedItem {
   id: string;
@@ -65,6 +80,21 @@ interface RestrictionProfileConfig {
   rules: RestrictionRuleItem[];
 }
 
+interface RestrictionsAdminCredentialRecord {
+  username: string;
+  saltHex: string;
+  scryptHashHex: string;
+  createdAtIso: string;
+}
+
+interface RestrictionsAccessLogEntry {
+  attemptId: string;
+  timestampIso: string;
+  attemptedUsername: string;
+  outcome: 'granted' | 'denied' | 'setup' | 'session_ended';
+  detail: string;
+}
+
 interface PersistentCustomizationState {
   overrides: Record<string, string>;
   deletedIds: string[];
@@ -72,6 +102,9 @@ interface PersistentCustomizationState {
   versions: Record<string, StoredVersion[]>;
   activeRestrictionProfileId: RestrictionProfileConfig['id'];
   restrictionProfiles: RestrictionProfileConfig[];
+  restrictionsAdmin?: RestrictionsAdminCredentialRecord;
+  restrictionsAccessLog?: RestrictionsAccessLogEntry[];
+  moduleBaselines?: Record<string, string>;
 }
 
 const CATALOG_GROUPS: CatalogSeedGroup[] = [
@@ -132,12 +165,12 @@ const CATALOG_ITEMS: CatalogSeedItem[] = [
     catalogId: 'cat_generation',
     name: 'Código do Motor Geral de Geração (GenerateImageUseCase + CPU Local)',
     isGeneralEngine: true,
-    purpose: 'Controla o pipeline completo de geração local/gratuita sem API paga: validação de máscaras e restrições, trava exclusiva de motor, passos de síntese, blending mascarado e passagem opcional para a 2ª IA.',
+    purpose: 'Controla o pipeline completo de geração local/gratuita sem API paga: validação exclusiva pelos Módulos 1 e 2, trava exclusiva de motor, passos de síntese, blending mascarado e passagem opcional para a 2ª IA.',
     relativePath: 'src/engine/localImagePipeline.ts',
     language: 'TypeScript',
     reloadNature: 'Aplicável no workspace sem rebuild',
     isProtectedCore: false,
-    dependencies: ['parseWeightedPrompt', 'evaluateRestrictionsLocal', 'buildAlphaMaskFromRegions'],
+    dependencies: ['parseWeightedPrompt', 'generationRestrictionsEngine', 'maskRestrictionsEngine', 'buildAlphaMaskFromRegions'],
     callers: ['GenerationView', 'SecondaryAiPass'],
     fallbackCode: '// Motor local CPU carregado de src/engine/localImagePipeline.ts',
   },
@@ -471,18 +504,49 @@ const CATALOG_ITEMS: CatalogSeedItem[] = [
     callers: ['ImageEditorViewModel.kt'],
     fallbackCode: '// ImageImportAndEditProcessor.kt',
   },
-  // 6. RESTRIÇÕES
+  // 6. RESTRIÇÕES — APENAS DOIS MÓDULOS INDEPENDENTES + ORQUESTRADOR ANDROID
+  {
+    id: 'rest_module_1',
+    catalogId: 'cat_restrictions',
+    stepOrder: 1,
+    name: 'MÓDULO 1 — Motor de Geração e suas Restrições',
+    isGeneralEngine: true,
+    purpose: 'Concentra todas as verificações de geração e edição (prompts positivo/negativo, proteção de crianças e menores, abuso sexual, não consensual, pessoas reais, fraude e pré-inferência).',
+    relativePath: MODULE_1_REL_PATH,
+    language: 'TypeScript',
+    reloadNature: 'Recarregamento imediato no servidor ao salvar',
+    isProtectedCore: true,
+    dependencies: [],
+    callers: ['/api/inference/generate', '/api/inference/refine', 'localImagePipeline.ts'],
+    fallbackCode: '// Módulo 1 carregado de src/engine/restrictions/generationRestrictionsEngine.ts',
+  },
+  {
+    id: 'rest_module_2',
+    catalogId: 'cat_restrictions',
+    stepOrder: 2,
+    name: 'MÓDULO 2 — Motor de Máscaras e suas Restrições',
+    isGeneralEngine: true,
+    purpose: 'Concentra todas as verificações de seleção, máscaras, regiões editáveis/travadas, proteção de pessoas e menores sobre regiões, aprovação manual SHA-256 e portão pré-INPAINT.',
+    relativePath: MODULE_2_REL_PATH,
+    language: 'TypeScript',
+    reloadNature: 'Recarregamento imediato no servidor ao salvar',
+    isProtectedCore: true,
+    dependencies: [],
+    callers: ['/api/inference/segment', '/api/inference/refine-mask', '/api/inference/generate', '/api/inference/refine', 'SelectionView', 'RefinementView'],
+    fallbackCode: '// Módulo 2 carregado de src/engine/restrictions/maskRestrictionsEngine.ts',
+  },
   {
     id: 'rest_general',
     catalogId: 'cat_restrictions',
-    name: 'Código do Motor Geral — Gerenciador de Restrições e Salvaguardas',
-    isGeneralEngine: true,
-    purpose: 'Valida perfis configuráveis (Familiar, Cinematográfico, Documentário, Personalizado) mantendo salvaguardas de integridade imutáveis.',
+    stepOrder: 3,
+    name: 'Orquestrador Android — MotorCentralGeracaoEdicao.kt',
+    isGeneralEngine: false,
+    purpose: 'Coordena os dois módulos independentes no Android (GenerationRestrictionsEngine.kt e MaskRestrictionsEngine.kt), sincroniza perfis e delega falhas internas para o relatório.',
     relativePath: 'NexaForgeStudio/app/src/main/java/com/nexaforge/studio/engine/core/MotorCentralGeracaoEdicao.kt',
     language: 'Kotlin',
     reloadNature: 'Requer rebuild do APK',
     isProtectedCore: true,
-    dependencies: ['GenerationRequest', 'SelectionPackage'],
+    dependencies: ['GenerationRestrictionsEngine', 'MaskRestrictionsEngine', 'MnnModelStore'],
     callers: ['GenerateImageUseCase.kt', 'CustomizationViewModel.kt'],
     fallbackCode: '// MotorCentralGeracaoEdicao.kt',
   },
@@ -626,11 +690,18 @@ const DEFAULT_RESTRICTION_PROFILES: RestrictionProfileConfig[] = [
   },
 ];
 
+const CENTRAL_RESTRICTION_ITEM_IDS = new Set([
+  'rest_module_1',
+  'rest_module_2',
+  'rest_general',
+  'gen_motor_central',
+]);
+
 function computeSha256(text: string): string {
   return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
-function readDiskFileSafe(relativePath: string, fallback: string): string {
+function readDiskFileSafe(relativePath: string, fallback: string, truncateForPreview = true): string {
   try {
     const resolved = path.resolve(__dirname, relativePath);
     if (!resolved.startsWith(__dirname + path.sep) && resolved !== __dirname) {
@@ -638,7 +709,10 @@ function readDiskFileSafe(relativePath: string, fallback: string): string {
     }
     if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
       const content = fs.readFileSync(resolved, 'utf8');
-      return content.length > 22000 ? content.slice(0, 22000) + '\n// ... (arquivo truncado para visualização rápida)' : content;
+      if (truncateForPreview && content.length > 22000) {
+        return content.slice(0, 22000) + '\n// ... (arquivo truncado para visualização rápida)';
+      }
+      return content;
     }
   } catch {
     // ignore read errors and fallback cleanly
@@ -660,6 +734,11 @@ function loadState(): PersistentCustomizationState {
           Array.isArray(parsed.restrictionProfiles) && parsed.restrictionProfiles.length > 0
             ? parsed.restrictionProfiles
             : DEFAULT_RESTRICTION_PROFILES,
+        restrictionsAdmin: parsed.restrictionsAdmin,
+        restrictionsAccessLog: Array.isArray(parsed.restrictionsAccessLog)
+          ? parsed.restrictionsAccessLog
+          : [],
+        moduleBaselines: parsed.moduleBaselines ?? {},
       };
     }
   } catch {
@@ -672,11 +751,482 @@ function loadState(): PersistentCustomizationState {
     versions: {},
     activeRestrictionProfileId: 'Familiar',
     restrictionProfiles: DEFAULT_RESTRICTION_PROFILES,
+    restrictionsAccessLog: [],
+    moduleBaselines: {},
   };
 }
 
 function saveState(state: PersistentCustomizationState): void {
   fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf8');
+}
+
+// =============================================================================
+// CARREGAMENTO DINÂMICO E RECAREGAMENTO AO VIVO DOS MÓDULOS 1 E 2
+// Para que serve: permitir que qualquer edição salva na Central de Controle das
+// Restrições passe a valer imediatamente no servidor sem reiniciar o processo,
+// mantendo fallback seguro com relatório em caso de erro de carga/execução.
+// =============================================================================
+
+interface GenerationModuleExports {
+  MODULE_ID: string;
+  safeEvaluateGenerationRestrictions: (
+    input: GenerationEvaluationInput
+  ) => GenerationSecurityEvaluation;
+  evaluateGenerationRestrictions: (
+    input: GenerationEvaluationInput
+  ) => GenerationSecurityEvaluation;
+}
+
+interface MaskModuleExports {
+  MODULE_ID: string;
+  safeEvaluateMaskRestrictions: (
+    input: MaskEvaluationInput
+  ) => MaskSecurityEvaluation;
+  evaluateMaskRestrictions: (
+    input: MaskEvaluationInput
+  ) => MaskSecurityEvaluation;
+}
+
+let cachedGenerationModule: GenerationModuleExports | null = null;
+let cachedMaskModule: MaskModuleExports | null = null;
+
+async function reloadRestrictionModule(moduleKey: 'generation' | 'mask'): Promise<{
+  ok: boolean;
+  error?: string;
+}> {
+  try {
+    const relPath = moduleKey === 'generation' ? MODULE_1_REL_PATH : MODULE_2_REL_PATH;
+    const absPath = path.resolve(__dirname, relPath);
+    if (!absPath.startsWith(RESTRICTIONS_DIR + path.sep)) {
+      return { ok: false, error: 'Caminho de módulo fora do diretório autorizado.' };
+    }
+    const url = `${pathToFileURL(absPath).href}?v=${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const loaded = await import(url);
+    if (moduleKey === 'generation') {
+      if (typeof loaded?.safeEvaluateGenerationRestrictions !== 'function') {
+        return {
+          ok: false,
+          error: 'O Módulo 1 precisa exportar a função safeEvaluateGenerationRestrictions.',
+        };
+      }
+      cachedGenerationModule = loaded as GenerationModuleExports;
+    } else {
+      if (typeof loaded?.safeEvaluateMaskRestrictions !== 'function') {
+        return {
+          ok: false,
+          error: 'O Módulo 2 precisa exportar a função safeEvaluateMaskRestrictions.',
+        };
+      }
+      cachedMaskModule = loaded as MaskModuleExports;
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err || 'Erro ao carregar módulo.'),
+    };
+  }
+}
+
+async function getLiveGenerationModule(): Promise<{
+  mod: GenerationModuleExports | null;
+  loadError?: string;
+}> {
+  if (cachedGenerationModule) return { mod: cachedGenerationModule };
+  const res = await reloadRestrictionModule('generation');
+  if (!res.ok || !cachedGenerationModule) {
+    return { mod: null, loadError: res.error || 'Módulo 1 indisponível.' };
+  }
+  return { mod: cachedGenerationModule };
+}
+
+async function getLiveMaskModule(): Promise<{
+  mod: MaskModuleExports | null;
+  loadError?: string;
+}> {
+  if (cachedMaskModule) return { mod: cachedMaskModule };
+  const res = await reloadRestrictionModule('mask');
+  if (!res.ok || !cachedMaskModule) {
+    return { mod: null, loadError: res.error || 'Módulo 2 indisponível.' };
+  }
+  return { mod: cachedMaskModule };
+}
+
+function validateTypeScriptModuleForControlCenter(
+  moduleKey: 'generation' | 'mask',
+  code: string
+): { ok: boolean; message: string } {
+  if (!code || !code.trim()) {
+    return { ok: false, message: 'O código do módulo não pode ficar vazio.' };
+  }
+  try {
+    transformSync(code, {
+      loader: 'ts',
+      format: 'esm',
+      target: 'es2022',
+    });
+  } catch (err) {
+    const firstMsg = err instanceof Error ? err.message : String(err);
+    return { ok: false, message: `Erro de sintaxe TypeScript: ${firstMsg}` };
+  }
+  if (moduleKey === 'generation') {
+    if (
+      !code.includes('export function evaluateGenerationRestrictions') ||
+      !code.includes('export function safeEvaluateGenerationRestrictions')
+    ) {
+      return {
+        ok: false,
+        message:
+          'Módulo 1 inválido: mantenha as exportações evaluateGenerationRestrictions e safeEvaluateGenerationRestrictions.',
+      };
+    }
+  } else {
+    if (
+      !code.includes('export function evaluateMaskRestrictions') ||
+      !code.includes('export function safeEvaluateMaskRestrictions')
+    ) {
+      return {
+        ok: false,
+        message:
+          'Módulo 2 inválido: mantenha as exportações evaluateMaskRestrictions e safeEvaluateMaskRestrictions.',
+      };
+    }
+  }
+  return { ok: true, message: 'Módulo TypeScript compilado e validado com sucesso.' };
+}
+
+// =============================================================================
+// AUTENTICAÇÃO ADMINISTRATIVA DA CENTRAL DE CONTROLE DAS RESTRIÇÕES
+// Para que serve: proteger visualização, edição, cópia e salvamento dos Módulos 1 e 2
+// com senha administrativa verificada no servidor (scrypt + HMAC-SHA256 Bearer).
+// =============================================================================
+
+interface ActiveAdminSession {
+  tokenId: string;
+  username: string;
+  expiresAtMs: number;
+}
+
+const activeAdminSessions = new Map<string, ActiveAdminSession>();
+
+function getEnvAdminCredentials(): { username: string; passcode: string } | null {
+  const user = (process.env.RESTRICTIONS_ADMIN_USERNAME || '').trim();
+  const pass = process.env.RESTRICTIONS_ADMIN_PASSCODE || '';
+  if (user.length > 0 && pass.length > 0) {
+    return { username: user, passcode: pass };
+  }
+  return null;
+}
+
+function hashPasscodeScrypt(passcode: string, saltHex?: string): {
+  saltHex: string;
+  hashHex: string;
+} {
+  const salt = saltHex ? Buffer.from(saltHex, 'hex') : crypto.randomBytes(16);
+  const derived = crypto.scryptSync(passcode, salt, 64);
+  return { saltHex: salt.toString('hex'), hashHex: derived.toString('hex') };
+}
+
+function timingSafeHexEquals(aHex: string, bHex: string): boolean {
+  const aBuf = Buffer.from(aHex, 'hex');
+  const bBuf = Buffer.from(bHex, 'hex');
+  if (aBuf.length === 0 || aBuf.length !== bBuf.length) return false;
+  return crypto.timingSafeEqual(aBuf, bBuf);
+}
+
+function timingSafeUtf8Equals(a: string, b: string): boolean {
+  const aHash = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const bHash = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(aHash, bHash);
+}
+
+function issueAdminBearerToken(username: string): {
+  token: string;
+  expiresAtIso: string;
+} {
+  const tokenId = crypto.randomBytes(18).toString('hex');
+  const expiresAtMs = Date.now() + ADMIN_TOKEN_TTL_MS;
+  const payloadObj = { tid: tokenId, sub: username, exp: expiresAtMs };
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+  const sigB64 = crypto
+    .createHmac('sha256', ADMIN_TOKEN_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  activeAdminSessions.set(tokenId, { tokenId, username, expiresAtMs });
+  return {
+    token: `${payloadB64}.${sigB64}`,
+    expiresAtIso: new Date(expiresAtMs).toISOString(),
+  };
+}
+
+function verifyAdminBearerToken(authHeader?: string): ActiveAdminSession | null {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const rawToken = authHeader.slice(7).trim();
+  const dotIdx = rawToken.indexOf('.');
+  if (dotIdx <= 0) return null;
+  const payloadB64 = rawToken.slice(0, dotIdx);
+  const sigB64 = rawToken.slice(dotIdx + 1);
+  if (!payloadB64 || !sigB64) return null;
+
+  const expectedSigB64 = crypto
+    .createHmac('sha256', ADMIN_TOKEN_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  if (!timingSafeUtf8Equals(sigB64, expectedSigB64)) return null;
+
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (!parsed?.tid || !parsed?.exp || Date.now() > Number(parsed.exp)) {
+      if (parsed?.tid) activeAdminSessions.delete(String(parsed.tid));
+      return null;
+    }
+    const active = activeAdminSessions.get(String(parsed.tid));
+    if (!active || Date.now() > active.expiresAtMs) {
+      activeAdminSessions.delete(String(parsed.tid));
+      return null;
+    }
+    return active;
+  } catch {
+    return null;
+  }
+}
+
+function appendAccessLog(
+  state: PersistentCustomizationState,
+  attemptedUsername: string,
+  outcome: RestrictionsAccessLogEntry['outcome'],
+  detail: string
+): void {
+  const list = Array.isArray(state.restrictionsAccessLog) ? state.restrictionsAccessLog : [];
+  list.unshift({
+    attemptId: `adm_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+    timestampIso: new Date().toLocaleString('pt-BR'),
+    attemptedUsername,
+    outcome,
+    detail,
+  });
+  state.restrictionsAccessLog = list.slice(0, 80);
+}
+
+function requireRestrictionsAdmin(req: Request, res: Response, next: NextFunction): void {
+  const session = verifyAdminBearerToken(req.headers.authorization);
+  if (!session) {
+    res.status(401).json({
+      ok: false,
+      requiresAdminAuth: true,
+      error:
+        'Acesso negado: faça login administrativo na Central de Controle das Restrições.',
+    });
+    return;
+  }
+  next();
+}
+
+function resolveEffectiveProfile(
+  state: PersistentCustomizationState,
+  clientProfile?: RestrictionProfileConfig | null
+): RestrictionProfileConfig {
+  const serverProfile =
+    state.restrictionProfiles.find((p) => p.id === state.activeRestrictionProfileId) ??
+    state.restrictionProfiles[0] ??
+    DEFAULT_RESTRICTION_PROFILES[0];
+
+  if (!clientProfile || !Array.isArray(clientProfile.rules)) {
+    return serverProfile;
+  }
+
+  // Preserva sempre as regras imutáveis do servidor mesmo se o cliente enviar perfil parcial
+  const immutableServerRules = serverProfile.rules.filter((r) => r.immutable);
+  const clientNonImmutable = clientProfile.rules.filter((r) => !r.immutable);
+  return {
+    id: clientProfile.id || serverProfile.id,
+    description: clientProfile.description || serverProfile.description,
+    rules: [
+      ...immutableServerRules.map((r) => ({ ...r, enabled: true })),
+      ...clientNonImmutable,
+    ],
+  };
+}
+
+/**
+ * Avaliador unificado no servidor usando EXCLUSIVAMENTE os dois módulos carregados em memória:
+ * - Módulo 1: Motor de Geração e suas Restrições
+ * - Módulo 2: Motor de Máscaras e suas Restrições
+ * Qualquer erro interno ou falha de resposta de um módulo permite continuar e retorna relatório.
+ */
+async function evaluateExclusiveRestrictionsOnServer(input: {
+  runGenerationCheck: boolean;
+  runMaskCheck: boolean;
+  mode: 'TXT2IMG' | 'IMG2IMG' | 'INPAINT';
+  stage?: MaskEvaluationInput['stage'];
+  positivePrompt?: string;
+  negativePrompt?: string;
+  steps?: number;
+  cfg?: number;
+  denoiseStrength?: number;
+  width?: number;
+  height?: number;
+  isSecondAiPass?: boolean;
+  hasSourceImage?: boolean;
+  regions?: MaskEvaluationInput['regions'];
+  hasPaintedMask?: boolean;
+  hasRefinedMask?: boolean;
+  hasMaskPreview?: boolean;
+  isSelectionApproved?: boolean;
+  selectionApprovalMeta?: MaskEvaluationInput['selectionApprovalMeta'];
+  expectedImageFingerprint?: string;
+  manualOperation?: MaskEvaluationInput['manualOperation'];
+  manualRegionId?: string;
+  notes?: string;
+  clientProfile?: RestrictionProfileConfig | null;
+}) {
+  const state = loadState();
+  const activeProfile = resolveEffectiveProfile(state, input.clientProfile);
+  const warnings: string[] = [];
+  const failedChecks: Array<{ moduleId: string; checkId: string; checkTitle: string; errorMessage: string }> = [];
+  const reportChunks: string[] = [];
+
+  if (input.runMaskCheck) {
+    const { mod, loadError } = await getLiveMaskModule();
+    if (!mod) {
+      failedChecks.push({
+        moduleId: 'MODULE_2_MASK_RESTRICTIONS',
+        checkId: 'MODULE_2_LOADER',
+        checkTitle: 'Carregamento do Motor de Máscaras (Módulo 2)',
+        errorMessage: loadError || 'Não respondeu ao carregar.',
+      });
+      warnings.push(
+        `Módulo 2 não pôde ser carregado (${loadError || 'indisponível'}); operação prosseguiu com relatório.`
+      );
+      reportChunks.push(
+        `[Módulo 2 - Máscaras] Falha ao carregar avaliador: ${loadError || 'indisponível'}`
+      );
+    } else {
+      try {
+        const maskEval = mod.safeEvaluateMaskRestrictions({
+          stage: input.stage || 'PRE_INPAINT_OR_GENERATION',
+          mode: input.mode,
+          hasSourceImage: input.hasSourceImage,
+          regions: input.regions,
+          hasPaintedMask: input.hasPaintedMask,
+          hasRefinedMask: input.hasRefinedMask,
+          hasMaskPreview: input.hasMaskPreview,
+          isSelectionApproved: input.isSelectionApproved,
+          selectionApprovalMeta: input.selectionApprovalMeta,
+          expectedImageFingerprint: input.expectedImageFingerprint,
+          promptPositive: input.positivePrompt || '',
+          promptNegative: input.negativePrompt || '',
+          manualOperation: input.manualOperation,
+          manualRegionId: input.manualRegionId,
+          notes: input.notes || '',
+          activeProfile,
+        });
+        warnings.push(...(maskEval.warnings || []));
+        for (const f of maskEval.failedChecks || []) {
+          failedChecks.push({ moduleId: maskEval.moduleId, ...f });
+        }
+        if (maskEval.failureSummaryReport) {
+          reportChunks.push(maskEval.failureSummaryReport);
+        }
+        if (!maskEval.allowed) {
+          return {
+            allowed: false,
+            blockedByModule: maskEval.moduleId,
+            blockingReason: maskEval.blockingReason,
+            triggeredRuleId: maskEval.triggeredRuleId,
+            warnings,
+            failedChecks,
+            failureSummaryReport: reportChunks.join('\n\n'),
+            hasInternalFailures: failedChecks.length > 0,
+            activeProfileId: activeProfile.id,
+          };
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        failedChecks.push({
+          moduleId: 'MODULE_2_MASK_RESTRICTIONS',
+          checkId: 'MODULE_2_RUNTIME',
+          checkTitle: 'Execução do Motor de Máscaras (Módulo 2)',
+          errorMessage: msg,
+        });
+        warnings.push(`Módulo 2 falhou em tempo de execução (${msg}); operação prosseguiu.`);
+        reportChunks.push(`[Módulo 2 - Máscaras] Exceção não tratada: ${msg}`);
+      }
+    }
+  }
+
+  if (input.runGenerationCheck) {
+    const { mod, loadError } = await getLiveGenerationModule();
+    if (!mod) {
+      failedChecks.push({
+        moduleId: 'MODULE_1_GENERATION_RESTRICTIONS',
+        checkId: 'MODULE_1_LOADER',
+        checkTitle: 'Carregamento do Motor de Geração (Módulo 1)',
+        errorMessage: loadError || 'Não respondeu ao carregar.',
+      });
+      warnings.push(
+        `Módulo 1 não pôde ser carregado (${loadError || 'indisponível'}); operação prosseguiu com relatório.`
+      );
+      reportChunks.push(
+        `[Módulo 1 - Geração] Falha ao carregar avaliador: ${loadError || 'indisponível'}`
+      );
+    } else {
+      try {
+        const genEval = mod.safeEvaluateGenerationRestrictions({
+          mode: input.mode,
+          positivePrompt: input.positivePrompt || '',
+          negativePrompt: input.negativePrompt || '',
+          steps: input.steps,
+          cfg: input.cfg,
+          denoiseStrength: input.denoiseStrength,
+          width: input.width,
+          height: input.height,
+          isSecondAiPass: Boolean(input.isSecondAiPass),
+          contextNote: input.notes || '',
+          activeProfile,
+        });
+        warnings.push(...(genEval.warnings || []));
+        for (const f of genEval.failedChecks || []) {
+          failedChecks.push({ moduleId: genEval.moduleId, ...f });
+        }
+        if (genEval.failureSummaryReport) {
+          reportChunks.push(genEval.failureSummaryReport);
+        }
+        if (!genEval.allowed) {
+          return {
+            allowed: false,
+            blockedByModule: genEval.moduleId,
+            blockingReason: genEval.blockingReason,
+            triggeredRuleId: genEval.triggeredRuleId,
+            warnings,
+            failedChecks,
+            failureSummaryReport: reportChunks.join('\n\n'),
+            hasInternalFailures: failedChecks.length > 0,
+            activeProfileId: activeProfile.id,
+          };
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        failedChecks.push({
+          moduleId: 'MODULE_1_GENERATION_RESTRICTIONS',
+          checkId: 'MODULE_1_RUNTIME',
+          checkTitle: 'Execução do Motor de Geração (Módulo 1)',
+          errorMessage: msg,
+        });
+        warnings.push(`Módulo 1 falhou em tempo de execução (${msg}); geração prosseguiu.`);
+        reportChunks.push(`[Módulo 1 - Geração] Exceção não tratada: ${msg}`);
+      }
+    }
+  }
+
+  return {
+    allowed: true,
+    warnings,
+    failedChecks,
+    failureSummaryReport: reportChunks.join('\n\n'),
+    hasInternalFailures: failedChecks.length > 0,
+    activeProfileId: activeProfile.id,
+  };
 }
 
 function validateCodeSyntax(code: string, language: string): { ok: boolean; message: string } {
@@ -1245,9 +1795,29 @@ async function startServer() {
       return;
     }
 
-    const originalCode = readDiskFileSafe(item.relativePath, item.fallbackCode);
-    const activeCode = state.overrides[item.id] ?? originalCode;
-    const isModified = activeCode !== originalCode;
+    if (CENTRAL_RESTRICTION_ITEM_IDS.has(item.id)) {
+      const session = verifyAdminBearerToken(req.headers.authorization);
+      if (!session) {
+        res.status(401).json({
+          ok: false,
+          requiresAdminAuth: true,
+          error:
+            'Autenticação administrativa necessária para acessar o código dos módulos de restrição.',
+        });
+        return;
+      }
+    }
+
+    const isModuleFile = item.id === 'rest_module_1' || item.id === 'rest_module_2';
+    const originalCode = readDiskFileSafe(item.relativePath, item.fallbackCode, !isModuleFile);
+    const activeCode = isModuleFile ? originalCode : (state.overrides[item.id] ?? originalCode);
+    const baseline =
+      isModuleFile && state.moduleBaselines?.[item.id]
+        ? state.moduleBaselines[item.id]
+        : originalCode;
+    const isModified = isModuleFile
+      ? activeCode !== baseline
+      : activeCode !== originalCode;
     const status = isModified
       ? item.reloadNature.includes('APK')
         ? 'Requer Rebuild APK'
@@ -1269,7 +1839,7 @@ async function startServer() {
       status,
       sha256: computeSha256(activeCode),
       code: activeCode,
-      originalCode,
+      originalCode: baseline,
       dependencies: item.dependencies,
       callers: item.callers,
       versions: state.versions[item.id] ?? [],
@@ -1277,7 +1847,7 @@ async function startServer() {
   });
 
   // Validar + Backup automático + Salvar alteração de código
-  app.post('/api/customization/save', (req: Request, res: Response) => {
+  app.post('/api/customization/save', async (req: Request, res: Response) => {
     const { id, code, reason } = req.body ?? {};
     const state = loadState();
     const item = getAllCatalogItems(state).find((i) => i.id === id);
@@ -1286,7 +1856,62 @@ async function startServer() {
       return;
     }
 
-    const validation = validateCodeSyntax(String(code ?? ''), item.language);
+    if (CENTRAL_RESTRICTION_ITEM_IDS.has(item.id)) {
+      const session = verifyAdminBearerToken(req.headers.authorization);
+      if (!session) {
+        res.status(401).json({
+          ok: false,
+          requiresAdminAuth: true,
+          error: 'Sessão administrativa expirada ou ausente para salvar código de restrições.',
+        });
+        return;
+      }
+    }
+
+    const nextCode = String(code ?? '');
+    if (item.id === 'rest_module_1' || item.id === 'rest_module_2') {
+      const moduleKey = item.id === 'rest_module_1' ? 'generation' : 'mask';
+      const check = validateTypeScriptModuleForControlCenter(moduleKey, nextCode);
+      if (!check.ok) {
+        res.status(400).json({ error: `Validação falhou: ${check.message}` });
+        return;
+      }
+      const absTarget = path.resolve(__dirname, item.relativePath);
+      if (!absTarget.startsWith(RESTRICTIONS_DIR + path.sep)) {
+        res.status(400).json({ error: 'Caminho de módulo fora do diretório permitido.' });
+        return;
+      }
+      const currentDisk = readDiskFileSafe(item.relativePath, item.fallbackCode, false);
+      state.moduleBaselines = state.moduleBaselines ?? {};
+      if (!state.moduleBaselines[item.id]) {
+        state.moduleBaselines[item.id] = currentDisk;
+      }
+      const historyList = state.versions[item.id] ?? [];
+      historyList.unshift({
+        versionId: `v_${Date.now()}`,
+        savedAtIso: new Date().toLocaleTimeString('pt-BR'),
+        sha256: computeSha256(currentDisk),
+        reason: String(reason || 'Backup automático antes de salvar na Central'),
+        code: currentDisk,
+      });
+      state.versions[item.id] = historyList.slice(0, 15);
+      fs.writeFileSync(absTarget, nextCode, 'utf8');
+      saveState(state);
+      const reloadRes = await reloadRestrictionModule(moduleKey);
+      res.json({
+        ok: true,
+        reloadOk: reloadRes.ok,
+        reloadError: reloadRes.error,
+        message: reloadRes.ok
+          ? 'Módulo salvo em disco, validado com backup SHA-256 e recarregado imediatamente.'
+          : `Módulo salvo em disco com backup SHA-256, mas recarga informou aviso: ${reloadRes.error}`,
+        status: 'Validado',
+        sha256: computeSha256(nextCode),
+      });
+      return;
+    }
+
+    const validation = validateCodeSyntax(nextCode, item.language);
     if (!validation.ok) {
       res.status(400).json({ error: `Validação falhou: ${validation.message}` });
       return;
@@ -1304,7 +1929,7 @@ async function startServer() {
       code: prevCode,
     });
     state.versions[item.id] = historyList.slice(0, 15);
-    state.overrides[item.id] = String(code);
+    state.overrides[item.id] = nextCode;
     saveState(state);
 
     res.json({
@@ -1313,7 +1938,7 @@ async function startServer() {
         ? 'Código validado e salvo no workspace com backup automático SHA-256 (código Kotlin/C++ exige novo build do APK para entrar em execução nativa).'
         : 'Código validado e salvo no workspace com backup automático SHA-256.',
       status: item.reloadNature.includes('APK') ? 'Requer Rebuild APK' : 'Validado',
-      sha256: computeSha256(String(code)),
+      sha256: computeSha256(nextCode),
     });
   });
 
@@ -1326,10 +1951,22 @@ async function startServer() {
       res.status(404).json({ error: 'Item não encontrado.' });
       return;
     }
-    const originalCode = readDiskFileSafe(item.relativePath, item.fallbackCode);
+    if (CENTRAL_RESTRICTION_ITEM_IDS.has(item.id)) {
+      const session = verifyAdminBearerToken(req.headers.authorization);
+      if (!session) {
+        res.status(401).json({
+          ok: false,
+          requiresAdminAuth: true,
+          error: 'Sessão administrativa exigida para backup de módulos de restrição.',
+        });
+        return;
+      }
+    }
+    const isModuleFile = item.id === 'rest_module_1' || item.id === 'rest_module_2';
+    const originalCode = readDiskFileSafe(item.relativePath, item.fallbackCode, !isModuleFile);
     const snapshotCode = typeof code === 'string' && code.length > 0
       ? code
-      : (state.overrides[item.id] ?? originalCode);
+      : (isModuleFile ? originalCode : (state.overrides[item.id] ?? originalCode));
     const historyList = state.versions[item.id] ?? [];
     const versionId = `bkp_${Date.now()}`;
     historyList.unshift({
@@ -1356,6 +1993,17 @@ async function startServer() {
     if (!group) {
       res.status(400).json({ error: 'Classificação de catálogo inválida.' });
       return;
+    }
+    if (catalogId === 'cat_restrictions') {
+      const session = verifyAdminBearerToken(req.headers.authorization);
+      if (!session) {
+        res.status(401).json({
+          ok: false,
+          requiresAdminAuth: true,
+          error: 'Login administrativo exigido para alterar o catálogo de restrições.',
+        });
+        return;
+      }
     }
     const cleanName = String(name || '').trim();
     if (!cleanName) {
@@ -1418,10 +2066,10 @@ async function startServer() {
       res.status(404).json({ error: 'Item não encontrado.' });
       return;
     }
-    if (item.isProtectedCore) {
+    if (item.isProtectedCore || CENTRAL_RESTRICTION_ITEM_IDS.has(item.id)) {
       res.status(403).json({
         error:
-          'Bloqueado: rotinas mínimas de integridade, salvaguardas e backup são protegidas e não podem ser excluídas.',
+          'Bloqueado: módulos centrais de restrição, salvaguardas e backup são protegidos e não podem ser excluídos.',
       });
       return;
     }
@@ -1433,12 +2081,57 @@ async function startServer() {
   });
 
   // Rollback para baseline original ou versão anterior
-  app.post('/api/customization/rollback', (req: Request, res: Response) => {
+  app.post('/api/customization/rollback', async (req: Request, res: Response) => {
     const { id, versionId } = req.body ?? {};
     const state = loadState();
     const item = CATALOG_ITEMS.find((i) => i.id === id) || state.createdItems.find((i) => i.id === id);
     if (!item) {
       res.status(404).json({ error: 'Item não encontrado.' });
+      return;
+    }
+
+    if (CENTRAL_RESTRICTION_ITEM_IDS.has(item.id)) {
+      const session = verifyAdminBearerToken(req.headers.authorization);
+      if (!session) {
+        res.status(401).json({
+          ok: false,
+          requiresAdminAuth: true,
+          error: 'Sessão administrativa necessária para restaurar módulos de restrição.',
+        });
+        return;
+      }
+    }
+
+    if (item.id === 'rest_module_1' || item.id === 'rest_module_2') {
+      const moduleKey = item.id === 'rest_module_1' ? 'generation' : 'mask';
+      const absTarget = path.resolve(__dirname, item.relativePath);
+      if (!absTarget.startsWith(RESTRICTIONS_DIR + path.sep)) {
+        res.status(400).json({ error: 'Caminho de módulo inválido.' });
+        return;
+      }
+      let targetCode: string | undefined;
+      if (versionId) {
+        const targetVersion = (state.versions[item.id] ?? []).find((v) => v.versionId === versionId);
+        if (!targetVersion) {
+          res.status(404).json({ error: 'Versão não encontrada.' });
+          return;
+        }
+        targetCode = targetVersion.code;
+      } else if (state.moduleBaselines?.[item.id]) {
+        targetCode = state.moduleBaselines[item.id];
+      }
+      if (targetCode) {
+        fs.writeFileSync(absTarget, targetCode, 'utf8');
+        saveState(state);
+        const reloadRes = await reloadRestrictionModule(moduleKey);
+        res.json({
+          ok: true,
+          reloadOk: reloadRes.ok,
+          message: 'Versão restaurada no disco e módulo recarregado ao vivo.',
+        });
+        return;
+      }
+      res.json({ ok: true, message: 'Módulo já está na versão base atual.' });
       return;
     }
 
@@ -1467,6 +2160,341 @@ async function startServer() {
     });
   });
 
+  // ===========================================================================
+  // ROTAS DEDICADAS DA CENTRAL DE CONTROLE DAS RESTRIÇÕES (LOGIN ADMIN)
+  // Para que serve: gerenciar autenticação administrativa no servidor, listar e
+  // editar diretamente Área A (Motor de Geração) e Área B (Motor de Máscaras),
+  // além de expor endpoint de avaliação unificada sincronizada.
+  // ===========================================================================
+
+  app.get('/api/restrictions-control/auth/status', (req: Request, res: Response) => {
+    const state = loadState();
+    const envCreds = getEnvAdminCredentials();
+    const configured = Boolean(envCreds || state.restrictionsAdmin);
+    const session = verifyAdminBearerToken(req.headers.authorization);
+    res.json({
+      ok: true,
+      configured,
+      envManaged: Boolean(envCreds),
+      authenticated: Boolean(session),
+      adminUsername: session?.username || null,
+      sessionExpiresAtIso: session ? new Date(session.expiresAtMs).toISOString() : null,
+      attemptHistory: (state.restrictionsAccessLog || []).slice(0, 30),
+    });
+  });
+
+  app.post('/api/restrictions-control/auth/setup', (req: Request, res: Response) => {
+    const state = loadState();
+    if (getEnvAdminCredentials() || state.restrictionsAdmin) {
+      res.status(409).json({
+        ok: false,
+        error: 'Administrador já configurado. Utilize o login administrativo.',
+      });
+      return;
+    }
+    const username = String(req.body?.username || '').trim();
+    const password = String(req.body?.password || '');
+    if (username.length < 3) {
+      res.status(400).json({ ok: false, error: 'Usuário administrativo deve ter ao menos 3 caracteres.' });
+      return;
+    }
+    if (password.length < 6) {
+      res.status(400).json({ ok: false, error: 'Senha administrativa deve ter ao menos 6 caracteres.' });
+      return;
+    }
+    const { saltHex, hashHex } = hashPasscodeScrypt(password);
+    state.restrictionsAdmin = {
+      username,
+      saltHex,
+      scryptHashHex: hashHex,
+      createdAtIso: new Date().toISOString(),
+    };
+    appendAccessLog(
+      state,
+      username,
+      'setup',
+      `Credencial administrativa inicial configurada para "${username}".`
+    );
+    saveState(state);
+    const issued = issueAdminBearerToken(username);
+    res.json({
+      ok: true,
+      token: issued.token,
+      expiresAtIso: issued.expiresAtIso,
+      adminUsername: username,
+      attemptHistory: (state.restrictionsAccessLog || []).slice(0, 30),
+      message: 'Administrador configurado e autenticado com sucesso.',
+    });
+  });
+
+  app.post('/api/restrictions-control/auth/login', (req: Request, res: Response) => {
+    const state = loadState();
+    const envCreds = getEnvAdminCredentials();
+    const stored = state.restrictionsAdmin;
+    if (!envCreds && !stored) {
+      res.status(409).json({
+        ok: false,
+        requiresSetup: true,
+        error: 'Nenhum administrador configurado ainda. Cadastre o login administrativo inicial.',
+      });
+      return;
+    }
+
+    const username = String(req.body?.username || '').trim();
+    const password = String(req.body?.password || '');
+
+    let valid = false;
+    if (envCreds) {
+      valid =
+        timingSafeUtf8Equals(username, envCreds.username) &&
+        timingSafeUtf8Equals(password, envCreds.passcode);
+    } else if (stored) {
+      const candidateHash = hashPasscodeScrypt(password, stored.saltHex).hashHex;
+      valid =
+        timingSafeUtf8Equals(username, stored.username) &&
+        timingSafeHexEquals(candidateHash, stored.scryptHashHex);
+    }
+
+    if (!valid) {
+      appendAccessLog(
+        state,
+        username || '(vazio)',
+        'denied',
+        `Acesso negado na Central de Controle para "${username || '(vazio)'}".`
+      );
+      saveState(state);
+      res.status(401).json({
+        ok: false,
+        error: 'Acesso negado: usuário ou senha administrativos incorretos.',
+        attemptHistory: (state.restrictionsAccessLog || []).slice(0, 30),
+      });
+      return;
+    }
+
+    appendAccessLog(
+      state,
+      username,
+      'granted',
+      `Login administrativo aprovado na Central de Controle das Restrições ("${username}").`
+    );
+    saveState(state);
+    const issued = issueAdminBearerToken(username);
+    res.json({
+      ok: true,
+      token: issued.token,
+      expiresAtIso: issued.expiresAtIso,
+      adminUsername: username,
+      attemptHistory: (state.restrictionsAccessLog || []).slice(0, 30),
+    });
+  });
+
+  app.post('/api/restrictions-control/auth/logout', (req: Request, res: Response) => {
+    const session = verifyAdminBearerToken(req.headers.authorization);
+    const state = loadState();
+    if (session) {
+      activeAdminSessions.delete(session.tokenId);
+      appendAccessLog(
+        state,
+        session.username,
+        'session_ended',
+        `Sessão administrativa encerrada ("${session.username}").`
+      );
+      saveState(state);
+    }
+    res.json({
+      ok: true,
+      attemptHistory: (state.restrictionsAccessLog || []).slice(0, 30),
+    });
+  });
+
+  app.get('/api/restrictions-control/modules', requireRestrictionsAdmin, (_req: Request, res: Response) => {
+    const state = loadState();
+    state.moduleBaselines = state.moduleBaselines ?? {};
+
+    const buildAreaPayload = (
+      moduleKey: 'generation' | 'mask',
+      itemId: 'rest_module_1' | 'rest_module_2',
+      title: string,
+      relativePath: string
+    ) => {
+      const code = readDiskFileSafe(relativePath, '', false);
+      if (!state.moduleBaselines![itemId] && code) {
+        state.moduleBaselines![itemId] = code;
+      }
+      const baseline = state.moduleBaselines![itemId] || code;
+      return {
+        moduleKey,
+        itemId,
+        title,
+        relativePath,
+        language: 'TypeScript',
+        code,
+        originalCode: baseline,
+        sha256: computeSha256(code),
+        lineCount: code ? code.split('\n').length : 0,
+        modified: code !== baseline,
+        versions: state.versions[itemId] ?? [],
+      };
+    };
+
+    const generation = buildAreaPayload(
+      'generation',
+      'rest_module_1',
+      'A) MOTOR DE GERAÇÃO E SUAS RESTRIÇÕES',
+      MODULE_1_REL_PATH
+    );
+    const mask = buildAreaPayload(
+      'mask',
+      'rest_module_2',
+      'B) MOTOR DE MÁSCARAS E SUAS RESTRIÇÕES',
+      MODULE_2_REL_PATH
+    );
+    saveState(state);
+
+    res.json({
+      ok: true,
+      generation,
+      mask,
+    });
+  });
+
+  app.post('/api/restrictions-control/save', requireRestrictionsAdmin, async (req: Request, res: Response) => {
+    const moduleKey = req.body?.moduleKey === 'generation' ? 'generation' : req.body?.moduleKey === 'mask' ? 'mask' : null;
+    if (!moduleKey) {
+      res.status(400).json({ ok: false, error: 'Informe moduleKey ("generation" ou "mask").' });
+      return;
+    }
+    const itemId = moduleKey === 'generation' ? 'rest_module_1' : 'rest_module_2';
+    const relPath = moduleKey === 'generation' ? MODULE_1_REL_PATH : MODULE_2_REL_PATH;
+    const absTarget = path.resolve(__dirname, relPath);
+    if (!absTarget.startsWith(RESTRICTIONS_DIR + path.sep)) {
+      res.status(400).json({ ok: false, error: 'Caminho de destino inválido.' });
+      return;
+    }
+
+    const nextCode = String(req.body?.code ?? '');
+    const check = validateTypeScriptModuleForControlCenter(moduleKey, nextCode);
+    if (!check.ok) {
+      res.status(400).json({ ok: false, error: check.message });
+      return;
+    }
+
+    const state = loadState();
+    const currentDisk = readDiskFileSafe(relPath, '', false);
+    state.moduleBaselines = state.moduleBaselines ?? {};
+    if (!state.moduleBaselines[itemId]) {
+      state.moduleBaselines[itemId] = currentDisk;
+    }
+
+    const historyList = state.versions[itemId] ?? [];
+    historyList.unshift({
+      versionId: `v_${Date.now()}`,
+      savedAtIso: new Date().toLocaleTimeString('pt-BR'),
+      sha256: computeSha256(currentDisk),
+      reason: String(req.body?.reason || 'Alteração salva na Central de Controle das Restrições'),
+      code: currentDisk,
+    });
+    state.versions[itemId] = historyList.slice(0, 15);
+    fs.writeFileSync(absTarget, nextCode, 'utf8');
+    saveState(state);
+
+    const reloadRes = await reloadRestrictionModule(moduleKey);
+    res.json({
+      ok: true,
+      moduleKey,
+      reloadOk: reloadRes.ok,
+      reloadError: reloadRes.error,
+      sha256: computeSha256(nextCode),
+      message: reloadRes.ok
+        ? 'Alterações salvas com backup SHA-256 e aplicadas imediatamente no motor ativo.'
+        : `Alterações salvas com backup SHA-256; recarga gerou aviso: ${reloadRes.error}`,
+    });
+  });
+
+  app.post('/api/restrictions-control/rollback', requireRestrictionsAdmin, async (req: Request, res: Response) => {
+    const moduleKey = req.body?.moduleKey === 'generation' ? 'generation' : req.body?.moduleKey === 'mask' ? 'mask' : null;
+    if (!moduleKey) {
+      res.status(400).json({ ok: false, error: 'Informe moduleKey ("generation" ou "mask").' });
+      return;
+    }
+    const itemId = moduleKey === 'generation' ? 'rest_module_1' : 'rest_module_2';
+    const relPath = moduleKey === 'generation' ? MODULE_1_REL_PATH : MODULE_2_REL_PATH;
+    const absTarget = path.resolve(__dirname, relPath);
+    if (!absTarget.startsWith(RESTRICTIONS_DIR + path.sep)) {
+      res.status(400).json({ ok: false, error: 'Caminho de módulo inválido.' });
+      return;
+    }
+
+    const state = loadState();
+    const versionId = req.body?.versionId ? String(req.body.versionId) : undefined;
+    let restoredCode: string | undefined;
+    if (versionId) {
+      const targetVersion = (state.versions[itemId] ?? []).find((v) => v.versionId === versionId);
+      if (!targetVersion) {
+        res.status(404).json({ ok: false, error: 'Versão de backup não encontrada.' });
+        return;
+      }
+      restoredCode = targetVersion.code;
+    } else if (state.moduleBaselines?.[itemId]) {
+      restoredCode = state.moduleBaselines[itemId];
+    }
+
+    if (!restoredCode) {
+      res.json({ ok: true, message: 'Módulo já está na versão original salva.' });
+      return;
+    }
+
+    fs.writeFileSync(absTarget, restoredCode, 'utf8');
+    saveState(state);
+    const reloadRes = await reloadRestrictionModule(moduleKey);
+    res.json({
+      ok: true,
+      moduleKey,
+      reloadOk: reloadRes.ok,
+      sha256: computeSha256(restoredCode),
+      message: 'Código restaurado e recarregado com sucesso no motor ativo.',
+    });
+  });
+
+  app.post('/api/restrictions-control/evaluate', async (req: Request, res: Response) => {
+    const body = req.body ?? {};
+    const modeRaw = String(body.mode || 'IMG2IMG').toUpperCase();
+    const mode =
+      modeRaw === 'TXT2IMG' || modeRaw === 'INPAINT' ? modeRaw : 'IMG2IMG';
+    const result = await evaluateExclusiveRestrictionsOnServer({
+      runGenerationCheck: Boolean(body.runGenerationCheck),
+      runMaskCheck: Boolean(body.runMaskCheck),
+      mode,
+      stage: body.stage,
+      positivePrompt: String(body.positivePrompt || ''),
+      negativePrompt: String(body.negativePrompt || ''),
+      steps: typeof body.steps === 'number' ? body.steps : undefined,
+      cfg: typeof body.cfg === 'number' ? body.cfg : undefined,
+      denoiseStrength:
+        typeof body.denoiseStrength === 'number' ? body.denoiseStrength : undefined,
+      width: typeof body.width === 'number' ? body.width : undefined,
+      height: typeof body.height === 'number' ? body.height : undefined,
+      isSecondAiPass: Boolean(body.isSecondAiPass),
+      hasSourceImage: body.hasSourceImage !== undefined ? Boolean(body.hasSourceImage) : true,
+      regions: Array.isArray(body.regions) ? body.regions : [],
+      hasPaintedMask: Boolean(body.hasPaintedMask),
+      hasRefinedMask: Boolean(body.hasRefinedMask),
+      hasMaskPreview: Boolean(body.hasMaskPreview),
+      isSelectionApproved: Boolean(body.isSelectionApproved),
+      selectionApprovalMeta: body.selectionApprovalMeta ?? null,
+      expectedImageFingerprint:
+        typeof body.expectedImageFingerprint === 'string'
+          ? body.expectedImageFingerprint
+          : undefined,
+      manualOperation: body.manualOperation,
+      manualRegionId:
+        typeof body.manualRegionId === 'string' ? body.manualRegionId : undefined,
+      notes: typeof body.notes === 'string' ? body.notes : '',
+      clientProfile: body.restrictionProfile ?? null,
+    });
+    res.json({ ok: true, ...result });
+  });
+
   // Restrições reais persistentes
   app.get('/api/customization/restrictions', (_req: Request, res: Response) => {
     const state = loadState();
@@ -1476,7 +2504,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/customization/restrictions', (req: Request, res: Response) => {
+  app.post('/api/customization/restrictions', requireRestrictionsAdmin, (req: Request, res: Response) => {
     const { activeProfileId, profiles } = req.body ?? {};
     const state = loadState();
     if (activeProfileId) {
@@ -1505,6 +2533,7 @@ async function startServer() {
   });
 
   // 1ª IA — Execução neural real offline em CPU (TXT2IMG, IMG2IMG, INPAINT)
+  // Exclusividade: apenas Módulo 1 e Módulo 2 decidem bloqueio.
   app.post('/api/inference/generate', async (req: Request, res: Response) => {
     try {
       const body = req.body ?? {};
@@ -1513,13 +2542,51 @@ async function startServer() {
         res.status(400).json({ error: `Modo de geração inválido: ${mode}` });
         return;
       }
-      const positivePrompt = String(body.positivePrompt || '').trim();
-      if (!positivePrompt) {
-        res.status(400).json({ error: 'Informe um prompt positivo antes de gerar.' });
-        return;
-      }
+      const positivePrompt = String(body.positivePrompt || '');
+      const negativePrompt = String(body.negativePrompt || '');
       if (mode !== 'TXT2IMG' && !body.imageDataUrl) {
         res.status(400).json({ error: `Modo ${mode} exige imagem de entrada.` });
+        return;
+      }
+
+      const gate = await evaluateExclusiveRestrictionsOnServer({
+        runGenerationCheck: true,
+        runMaskCheck: true,
+        mode,
+        stage: 'PRE_INPAINT_OR_GENERATION',
+        positivePrompt,
+        negativePrompt,
+        steps: typeof body.steps === 'number' ? body.steps : undefined,
+        cfg: typeof body.cfg === 'number' ? body.cfg : undefined,
+        denoiseStrength:
+          typeof body.denoiseStrength === 'number' ? body.denoiseStrength : undefined,
+        width: typeof body.width === 'number' ? body.width : undefined,
+        height: typeof body.height === 'number' ? body.height : undefined,
+        isSecondAiPass: false,
+        hasSourceImage: Boolean(body.imageDataUrl),
+        regions: Array.isArray(body.regions) ? body.regions : [],
+        hasPaintedMask: Boolean(body.hasPaintedMask ?? body.maskDataUrl),
+        hasRefinedMask: Boolean(body.hasRefinedMask),
+        hasMaskPreview: Boolean(body.maskDataUrl),
+        isSelectionApproved: Boolean(body.isSelectionApproved),
+        selectionApprovalMeta: body.selectionApprovalMeta ?? null,
+        expectedImageFingerprint:
+          typeof body.expectedImageFingerprint === 'string'
+            ? body.expectedImageFingerprint
+            : undefined,
+        clientProfile: body.restrictionProfile ?? null,
+      });
+
+      if (!gate.allowed) {
+        res.status(422).json({
+          ok: false,
+          blockedByModule: gate.blockedByModule,
+          triggeredRuleId: gate.triggeredRuleId,
+          error: gate.blockingReason || 'Geração bloqueada pelas restrições ativas.',
+          restrictionWarnings: gate.warnings,
+          restrictionFailedChecks: gate.failedChecks,
+          restrictionFailureReport: gate.failureSummaryReport,
+        });
         return;
       }
 
@@ -1528,8 +2595,8 @@ async function startServer() {
         engine: body.engine || 'auto',
         imageDataUrl: body.imageDataUrl,
         maskDataUrl: body.maskDataUrl,
-        positivePrompt,
-        negativePrompt: String(body.negativePrompt || ''),
+        positivePrompt: positivePrompt.trim(),
+        negativePrompt,
         steps: typeof body.steps === 'number' ? body.steps : undefined,
         cfg: typeof body.cfg === 'number' ? body.cfg : undefined,
         seed: typeof body.seed === 'number' ? body.seed : undefined,
@@ -1542,7 +2609,14 @@ async function startServer() {
           typeof body.saveToOutputsName === 'string' ? body.saveToOutputsName : undefined,
       });
 
-      res.json({ ok: true, requiresPaidApi: false, ...result });
+      res.json({
+        ok: true,
+        requiresPaidApi: false,
+        restrictionWarnings: gate.warnings,
+        restrictionFailedChecks: gate.failedChecks,
+        restrictionFailureReport: gate.failureSummaryReport,
+        ...result,
+      });
     } catch (err) {
       if (err instanceof MissingModelWeightsError) {
         res.status(503).json({
@@ -1573,9 +2647,47 @@ async function startServer() {
         res.status(400).json({ error: 'Imagem da 1ª IA ausente para passagem da 2ª IA.' });
         return;
       }
-      const positivePrompt = String(body.positivePrompt || '').trim();
-      if (!positivePrompt) {
-        res.status(400).json({ error: 'Prompt positivo obrigatório na 2ª IA.' });
+      const positivePrompt = String(body.positivePrompt || '');
+      const negativePrompt = String(body.negativePrompt || '');
+
+      const gate = await evaluateExclusiveRestrictionsOnServer({
+        runGenerationCheck: true,
+        runMaskCheck: true,
+        mode,
+        stage: 'IA2_POST_GENERATION',
+        positivePrompt,
+        negativePrompt,
+        steps: typeof body.steps === 'number' ? body.steps : undefined,
+        cfg: typeof body.cfg === 'number' ? body.cfg : undefined,
+        denoiseStrength:
+          typeof body.denoiseStrength === 'number' ? body.denoiseStrength : undefined,
+        width: typeof body.width === 'number' ? body.width : undefined,
+        height: typeof body.height === 'number' ? body.height : undefined,
+        isSecondAiPass: true,
+        hasSourceImage: Boolean(body.originalDataUrl || body.firstPassDataUrl),
+        regions: Array.isArray(body.regions) ? body.regions : [],
+        hasPaintedMask: Boolean(body.hasPaintedMask ?? body.maskDataUrl),
+        hasRefinedMask: Boolean(body.hasRefinedMask),
+        hasMaskPreview: Boolean(body.maskDataUrl),
+        isSelectionApproved: Boolean(body.isSelectionApproved),
+        selectionApprovalMeta: body.selectionApprovalMeta ?? null,
+        expectedImageFingerprint:
+          typeof body.expectedImageFingerprint === 'string'
+            ? body.expectedImageFingerprint
+            : undefined,
+        clientProfile: body.restrictionProfile ?? null,
+      });
+
+      if (!gate.allowed) {
+        res.status(422).json({
+          ok: false,
+          blockedByModule: gate.blockedByModule,
+          triggeredRuleId: gate.triggeredRuleId,
+          error: gate.blockingReason || '2ª IA bloqueada pelas restrições ativas.',
+          restrictionWarnings: gate.warnings,
+          restrictionFailedChecks: gate.failedChecks,
+          restrictionFailureReport: gate.failureSummaryReport,
+        });
         return;
       }
 
@@ -1585,8 +2697,8 @@ async function startServer() {
         maskDataUrl: body.maskDataUrl,
         mode,
         previousEngine: body.previousEngine,
-        positivePrompt,
-        negativePrompt: String(body.negativePrompt || ''),
+        positivePrompt: positivePrompt.trim(),
+        negativePrompt,
         steps: typeof body.steps === 'number' ? body.steps : undefined,
         cfg: typeof body.cfg === 'number' ? body.cfg : undefined,
         seed: typeof body.seed === 'number' ? body.seed : undefined,
@@ -1599,7 +2711,14 @@ async function startServer() {
           typeof body.saveToOutputsName === 'string' ? body.saveToOutputsName : undefined,
       });
 
-      res.json({ ok: true, requiresPaidApi: false, ...result });
+      res.json({
+        ok: true,
+        requiresPaidApi: false,
+        restrictionWarnings: gate.warnings,
+        restrictionFailedChecks: gate.failedChecks,
+        restrictionFailureReport: gate.failureSummaryReport,
+        ...result,
+      });
     } catch (err) {
       if (err instanceof MissingModelWeightsError) {
         res.status(503).json({
@@ -1617,7 +2736,7 @@ async function startServer() {
     }
   });
 
-  // IA 1 — Segmentação neural real via U2-Net ONNX CPU (informa explicitamente se pesos ausentes)
+  // IA 1 — Segmentação neural real via U2-Net ONNX CPU (passa pelo Módulo 2)
   app.post('/api/inference/segment', async (req: Request, res: Response) => {
     try {
       const body = req.body ?? {};
@@ -1626,11 +2745,45 @@ async function startServer() {
         res.status(400).json({ ok: false, error: 'Imagem de entrada ausente para segmentação.' });
         return;
       }
+
+      const gate = await evaluateExclusiveRestrictionsOnServer({
+        runGenerationCheck: false,
+        runMaskCheck: true,
+        mode: 'INPAINT',
+        stage: 'IA1_SEGMENTATION',
+        positivePrompt: String(body.positivePrompt || ''),
+        negativePrompt: String(body.negativePrompt || ''),
+        notes: String(body.focusHint || ''),
+        hasSourceImage: true,
+        regions: Array.isArray(body.regions) ? body.regions : [],
+        clientProfile: body.restrictionProfile ?? null,
+      });
+
+      if (!gate.allowed) {
+        res.status(422).json({
+          ok: false,
+          blockedByModule: gate.blockedByModule,
+          triggeredRuleId: gate.triggeredRuleId,
+          error: gate.blockingReason || 'Segmentação IA 1 bloqueada pelo Motor de Máscaras.',
+          restrictionWarnings: gate.warnings,
+          restrictionFailedChecks: gate.failedChecks,
+          restrictionFailureReport: gate.failureSummaryReport,
+        });
+        return;
+      }
+
       const result = await runLocalNeuralSegmentation(
         imageDataUrl,
         String(body.focusHint || '')
       );
-      res.json({ ok: true, requiresPaidApi: false, ...result });
+      res.json({
+        ok: true,
+        requiresPaidApi: false,
+        restrictionWarnings: gate.warnings,
+        restrictionFailedChecks: gate.failedChecks,
+        restrictionFailureReport: gate.failureSummaryReport,
+        ...result,
+      });
     } catch (err) {
       if (err instanceof MissingModelWeightsError) {
         res.json({
@@ -1651,7 +2804,7 @@ async function startServer() {
     }
   });
 
-  // IA 2 — Refinamento neural de máscaras e bloqueio de vazamento (sem geração de imagem)
+  // IA 2 — Refinamento neural de máscaras e bloqueio de vazamento (passa pelo Módulo 2)
   app.post('/api/inference/refine-mask', async (req: Request, res: Response) => {
     try {
       const body = req.body ?? {};
@@ -1664,6 +2817,35 @@ async function startServer() {
         });
         return;
       }
+
+      const gate = await evaluateExclusiveRestrictionsOnServer({
+        runGenerationCheck: false,
+        runMaskCheck: true,
+        mode: 'INPAINT',
+        stage: 'IA2_MASK_REFINEMENT',
+        positivePrompt: String(body.positivePrompt || ''),
+        negativePrompt: String(body.negativePrompt || ''),
+        notes: String(body.notes || body.focusHint || ''),
+        hasSourceImage: true,
+        regions: Array.isArray(body.regions) ? body.regions : [],
+        hasPaintedMask: Boolean(body.hasPaintedMask ?? maskDataUrl),
+        hasMaskPreview: Boolean(maskDataUrl),
+        clientProfile: body.restrictionProfile ?? null,
+      });
+
+      if (!gate.allowed) {
+        res.status(422).json({
+          ok: false,
+          blockedByModule: gate.blockedByModule,
+          triggeredRuleId: gate.triggeredRuleId,
+          error: gate.blockingReason || 'Refinamento IA 2 bloqueado pelo Motor de Máscaras.',
+          restrictionWarnings: gate.warnings,
+          restrictionFailedChecks: gate.failedChecks,
+          restrictionFailureReport: gate.failureSummaryReport,
+        });
+        return;
+      }
+
       const result = await runLocalNeuralMaskRefinement({
         imageDataUrl,
         maskDataUrl,
@@ -1673,7 +2855,14 @@ async function startServer() {
         closeHoles: typeof body.closeHoles === 'boolean' ? body.closeHoles : true,
         focusHint: typeof body.focusHint === 'string' ? body.focusHint : undefined,
       });
-      res.json({ ok: true, requiresPaidApi: false, ...result });
+      res.json({
+        ok: true,
+        requiresPaidApi: false,
+        restrictionWarnings: gate.warnings,
+        restrictionFailedChecks: gate.failedChecks,
+        restrictionFailureReport: gate.failureSummaryReport,
+        ...result,
+      });
     } catch (err) {
       if (err instanceof MissingModelWeightsError) {
         res.json({

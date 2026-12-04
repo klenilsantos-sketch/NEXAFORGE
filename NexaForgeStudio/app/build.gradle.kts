@@ -135,6 +135,8 @@ val syncCustomizationSourcesAsset by tasks.registering {
     val repoRoot = rootProject.projectDir
     val assetsOutDir = file("src/main/assets/customization_sources")
     val pathsToSync = listOf(
+        "app/src/main/java/com/nexaforge/studio/engine/restrictions/GenerationRestrictionsEngine.kt",
+        "app/src/main/java/com/nexaforge/studio/engine/restrictions/MaskRestrictionsEngine.kt",
         "app/src/main/java/com/nexaforge/studio/engine/core/MotorCentralGeracaoEdicao.kt",
         "app/src/main/java/com/nexaforge/studio/engine/generation/MnnModelStore.kt",
         "app/src/main/java/com/nexaforge/studio/engine/orchestration/EngineResourceManager.kt",

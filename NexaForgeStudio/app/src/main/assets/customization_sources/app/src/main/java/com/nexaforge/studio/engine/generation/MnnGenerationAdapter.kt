@@ -8,6 +8,7 @@ import android.os.SystemClock
 import android.util.Base64
 import androidx.core.content.ContextCompat
 import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
+import com.nexaforge.studio.core.diagnostics.DiagnosticSeverity
 import com.nexaforge.studio.core.storage.PrivateImageStorage
 import com.nexaforge.studio.domain.model.BackendRuntimeState
 import com.nexaforge.studio.domain.model.EngineCapabilities
@@ -18,6 +19,11 @@ import com.nexaforge.studio.domain.model.GenerationResult
 import com.nexaforge.studio.domain.model.LoadResult
 import com.nexaforge.studio.domain.model.LocalDreamWireProtocol
 import com.nexaforge.studio.domain.model.SseEventParsed
+import com.nexaforge.studio.engine.core.RestrictionProfileId
+import com.nexaforge.studio.engine.core.RestrictionProfileState
+import com.nexaforge.studio.engine.core.WorkspaceRulesPolicy
+import com.nexaforge.studio.engine.restrictions.MaskRestrictionStage
+import com.nexaforge.studio.engine.restrictions.MaskRestrictionsEngine
 import com.nexaforge.studio.service.BackendRuntimeBus
 import com.nexaforge.studio.service.ImageBackendService
 import kotlinx.coroutines.CancellationException
@@ -37,15 +43,16 @@ import java.net.URL
 import kotlin.coroutines.coroutineContext
 
 /**
- * Adaptador Kotlin do motor de geração MNN/SD 1.5 (Etapa 7: foco em txt2img mínimo).
- * Comunica com o processo nativo exclusivamente por loopback local HTTP/SSE (127.0.0.1).
+ * Para que serve: Adaptador Kotlin do motor de geração MNN/SD 1.5 que comunica com o processo
+ * nativo via loopback HTTP/SSE local (127.0.0.1), delegando validações de máscara exclusivamente ao Módulo 2.
  */
 class MnnGenerationAdapter(
     private val context: Context,
     private val modelStore: MnnModelStore,
     private val privateImageStorage: PrivateImageStorage,
     private val port: Int = ImageBackendService.DEFAULT_PORT,
-    private val manageForegroundService: Boolean = true
+    private val manageForegroundService: Boolean = true,
+    private val maskRestrictionsEngine: MaskRestrictionsEngine = MaskRestrictionsEngine()
 ) : ImageGenerationEngine {
 
     private val _backendState = MutableStateFlow(BackendRuntimeState.STOPPED)
@@ -229,16 +236,57 @@ class MnnGenerationAdapter(
     ): GenerationResult = withContext(Dispatchers.IO) {
         coroutineContext.ensureActive()
 
-        if (request.selection != null && !request.selection.approved) {
-            val msg = "A seleção precisa ser aprovada antes da geração."
-            AppDiagnosticsCenter.reportRuleBlock(
-                title = "Geração bloqueada: seleção não aprovada",
-                whereHappened = "MnnGenerationAdapter.generate",
-                moment = "Pré-validação de máscara para modo ${request.mode.wireValue}",
-                blockingReason = msg,
-                triggeringCall = "MnnGenerationAdapter.generate(mode=${request.mode.wireValue}, modelId=${request.modelId})"
-            )
-            return@withContext GenerationResult(success = false, errorMessage = msg)
+        // Para que serve: garante que toda execução direta no adaptador passe pelo Módulo 2 (Motor de Máscaras);
+        // se o módulo falhar internamente sem reprovar regra, registra no relatório e continua a geração.
+        if (request.selection != null || request.mode == GenerationMode.INPAINT) {
+            val maskEval = try {
+                maskRestrictionsEngine.evaluate(
+                    stage = MaskRestrictionStage.PRE_INPAINT_OR_GENERATION,
+                    mode = request.mode,
+                    selection = request.selection,
+                    originalImagePath = request.inputImagePath ?: request.selection?.originalImagePath,
+                    promptPositive = request.promptPositive,
+                    promptNegative = request.promptNegative,
+                    activeProfile = RestrictionProfileState(
+                        profileId = RestrictionProfileId.FAMILIAR,
+                        rules = emptyList()
+                    ),
+                    workspacePolicy = WorkspaceRulesPolicy(
+                        activeProfileId = RestrictionProfileId.FAMILIAR,
+                        requireExifOrientationFix = false
+                    ),
+                    requireFilesOnDisk = false,
+                    hasPreEncodedMask = request.maskBase64.isNotBlank(),
+                    requireApprovalSeal = (request.selection?.approvalSealSha256?.isNotBlank() == true)
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                AppDiagnosticsCenter.reportError(
+                    title = "Falha interna no Motor de Máscaras (adaptador MNN)",
+                    whereHappened = "MnnGenerationAdapter.generate -> MaskRestrictionsEngine.evaluate",
+                    moment = "Pré-validação de máscara para modo ${request.mode.wireValue}",
+                    whatCaused = t.message ?: t.javaClass.simpleName,
+                    triggeringCall = "MnnGenerationAdapter.generate(mode=${request.mode.wireValue}, modelId=${request.modelId})",
+                    throwable = t,
+                    whyOverride = "O módulo de máscaras falhou ao executar e foi registrado no relatório sem bloquear a operação.",
+                    severity = DiagnosticSeverity.ERROR,
+                    showPopup = false
+                )
+                null
+            }
+            if (maskEval != null && !maskEval.allowed) {
+                val msg = maskEval.blockingReason ?: "Seleção ou máscara recusada pelo Motor de Máscaras (Módulo 2)."
+                AppDiagnosticsCenter.reportRuleBlock(
+                    title = "Geração bloqueada pelo Motor de Máscaras (Módulo 2)",
+                    whereHappened = "MnnGenerationAdapter.generate -> MaskRestrictionsEngine",
+                    moment = "Pré-validação de máscara para modo ${request.mode.wireValue}",
+                    blockingReason = msg,
+                    triggeringCall = "MnnGenerationAdapter.generate(mode=${request.mode.wireValue}, modelId=${request.modelId})",
+                    ruleId = maskEval.triggeredRuleId
+                )
+                return@withContext GenerationResult(success = false, errorMessage = msg)
+            }
         }
 
         val validationError = request.validate(maxCpuEdgePx = 512)

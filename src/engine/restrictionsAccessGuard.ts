@@ -1,10 +1,14 @@
-export type RestrictionsAuthStep =
-  | 'locked'
-  | 'step1_confirmation'
-  | 'step2_authentication'
-  | 'step3_unlocked';
+// =============================================================================
+// GUARDA DE ACESSO ADMINISTRATIVO — CENTRAL DE CONTROLE DAS RESTRIÇÕES
+// =============================================================================
+// Para que serve este arquivo:
+// Conectar a interface da Central de Controle das Restrições às rotas protegidas
+// do servidor local (/api/restrictions-control/*), sem armazenar senhas embutidas
+// no cliente e mantendo o token Bearer apenas na memória da sessão React.
+// =============================================================================
 
 export type RestrictionsAccessOutcome =
+  | 'setup'
   | 'granted'
   | 'denied'
   | 'cancelled'
@@ -18,33 +22,52 @@ export interface RestrictionsAccessAttempt {
   detail: string;
 }
 
-export interface RestrictionsAccessState {
-  step: RestrictionsAuthStep;
-  isEditUnlocked: boolean;
-  errorMessage: string | null;
-  failedAttemptsCount: number;
-  unlockedAtIso: string | null;
-  pendingTargetDescription: string | null;
+export interface RestrictionsAdminAuthStatus {
+  configured: boolean;
+  envManaged: boolean;
+  authenticated: boolean;
+  adminUsername: string | null;
+  sessionExpiresAtIso: string | null;
   attemptHistory: RestrictionsAccessAttempt[];
 }
 
-// Credenciais fixas incorporadas localmente para uso pessoal offline
-const EMBEDDED_USERNAME = 'admin25';
-const EMBEDDED_PASSWORD = '251540';
-const STORAGE_KEY = 'nexaforge_restrictions_access_log_v1';
-const MAX_HISTORY_ENTRIES = 100;
+export interface ControlCenterModuleVersion {
+  versionId: string;
+  savedAtIso: string;
+  sha256: string;
+  reason: string;
+  code: string;
+}
+
+export interface ControlCenterModuleArea {
+  moduleKey: 'generation' | 'mask';
+  itemId: 'rest_module_1' | 'rest_module_2';
+  title: string;
+  relativePath: string;
+  language: string;
+  code: string;
+  originalCode: string;
+  sha256: string;
+  lineCount: number;
+  modified: boolean;
+  versions: ControlCenterModuleVersion[];
+}
 
 export const RESTRICTIONS_CONFIRMATION_MESSAGE =
-  'Você realmente deseja editar o código-fonte das restrições? Alterações incorretas podem comprometer o funcionamento do aplicativo.';
-
-export const RESTRICTIONS_ACCESS_DENIED_MESSAGE =
-  'Acesso negado: usuário ou senha incorretos. Tente novamente.';
+  'Você está acessando a Central de Controle das Restrições. Todas as regras de geração e de máscaras ficam concentradas exclusivamente no Módulo 1 e no Módulo 2.';
 
 export const CENTRAL_RESTRICTIONS_ITEM_IDS = new Set([
+  'rest_module_1',
+  'rest_module_2',
   'rest_general',
   'gen_motor_central',
 ]);
 
+/**
+ * Identifica se um item do catálogo pertence aos arquivos centrais de restrições.
+ * Para que serve: exigir token administrativo válido ao abrir, salvar ou restaurar
+ * os códigos dos Módulos 1 e 2 mesmo quando acessados pela aba Catálogo.
+ */
 export function isCentralRestrictionsCatalogItem(
   itemId?: string | null,
   relativePath?: string | null
@@ -53,6 +76,10 @@ export function isCentralRestrictionsCatalogItem(
   if (!relativePath) return false;
   const norm = relativePath.replace(/\\/g, '/');
   return (
+    norm.endsWith('generationRestrictionsEngine.ts') ||
+    norm.endsWith('maskRestrictionsEngine.ts') ||
+    norm.endsWith('GenerationRestrictionsEngine.kt') ||
+    norm.endsWith('MaskRestrictionsEngine.kt') ||
     norm.endsWith('MotorCentralGeracaoEdicao.kt') ||
     norm.endsWith('RestrictionsManager.kt') ||
     norm.endsWith('rules/nexaforge_rules.json') ||
@@ -60,218 +87,200 @@ export function isCentralRestrictionsCatalogItem(
   );
 }
 
-function constantTimeStringEquals(a: string, b: string): boolean {
-  const maxLen = Math.max(a.length, b.length);
-  let diff = a.length ^ b.length;
-  for (let i = 0; i < maxLen; i++) {
-    const ca = i < a.length ? a.charCodeAt(i) : 0;
-    const cb = i < b.length ? b.charCodeAt(i) : 0;
-    diff |= ca ^ cb;
+/**
+ * Constrói cabeçalhos JSON com Bearer opcional quando há sessão administrativa ativa.
+ * Para que serve: autenticar chamadas protegidas sem gravar token em localStorage.
+ */
+export function buildAdminAuthHeaders(token?: string | null): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
   }
-  return diff === 0;
+  return headers;
 }
 
-function readLocalAccessHistory(): RestrictionsAccessAttempt[] {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return [];
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.slice(0, MAX_HISTORY_ENTRIES) : [];
-  } catch {
-    return [];
-  }
-}
-
-function writeLocalAccessHistory(entries: RestrictionsAccessAttempt[]): void {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    window.localStorage.setItem(
-      STORAGE_KEY,
-      JSON.stringify(entries.slice(0, MAX_HISTORY_ENTRIES))
-    );
-  } catch {
-    // ignore storage quota errors
-  }
-}
-
-export function createInitialRestrictionsAccessState(): RestrictionsAccessState {
-  return {
-    step: 'locked',
-    isEditUnlocked: false,
-    errorMessage: null,
-    failedAttemptsCount: 0,
-    unlockedAtIso: null,
-    pendingTargetDescription: null,
-    attemptHistory: readLocalAccessHistory(),
-  };
-}
-
-function recordAttempt(
-  current: RestrictionsAccessState,
-  attemptedUsername: string,
-  outcome: RestrictionsAccessOutcome,
-  detail: string
-): RestrictionsAccessAttempt[] {
-  const entry: RestrictionsAccessAttempt = {
-    attemptId: `auth_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    timestampIso: new Date().toLocaleString('pt-BR'),
-    attemptedUsername,
-    outcome,
-    detail,
-  };
-  const updated = [entry, ...current.attemptHistory].slice(0, MAX_HISTORY_ENTRIES);
-  writeLocalAccessHistory(updated);
-  return updated;
-}
-
-export function beginRestrictionsEditAuthorization(
-  state: RestrictionsAccessState,
-  targetDescription = 'Código central das restrições'
-): RestrictionsAccessState {
-  if (state.step === 'step3_unlocked' && state.isEditUnlocked) {
-    return state;
+/**
+ * Consulta o status da configuração e sessão administrativa no servidor.
+ */
+export async function fetchControlCenterAuthStatus(
+  token?: string | null
+): Promise<RestrictionsAdminAuthStatus> {
+  const resp = await fetch('/api/restrictions-control/auth/status', {
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.error || 'Falha ao verificar status do login administrativo.');
   }
   return {
-    ...state,
-    step: 'step1_confirmation',
-    isEditUnlocked: false,
-    errorMessage: null,
-    pendingTargetDescription: targetDescription,
+    configured: Boolean(data.configured),
+    envManaged: Boolean(data.envManaged),
+    authenticated: Boolean(data.authenticated),
+    adminUsername: data.adminUsername || null,
+    sessionExpiresAtIso: data.sessionExpiresAtIso || null,
+    attemptHistory: Array.isArray(data.attemptHistory) ? data.attemptHistory : [],
   };
 }
 
-export function cancelRestrictionsConfirmation(
-  state: RestrictionsAccessState
-): RestrictionsAccessState {
-  const attemptHistory = recordAttempt(
-    state,
-    '',
-    'cancelled',
-    'Confirmação inicial cancelada pelo usuário.'
-  );
-  return {
-    ...state,
-    step: 'locked',
-    isEditUnlocked: false,
-    errorMessage: null,
-    pendingTargetDescription: null,
-    attemptHistory,
-  };
-}
-
-export function proceedRestrictionsToAuthentication(
-  state: RestrictionsAccessState
-): RestrictionsAccessState {
-  if (state.step !== 'step1_confirmation') {
-    return beginRestrictionsEditAuthorization(state);
-  }
-  return {
-    ...state,
-    step: 'step2_authentication',
-    isEditUnlocked: false,
-    errorMessage: null,
-  };
-}
-
-export function cancelRestrictionsAuthentication(
-  state: RestrictionsAccessState
-): RestrictionsAccessState {
-  const attemptHistory = recordAttempt(
-    state,
-    '',
-    'cancelled',
-    'Autenticação local cancelada pelo usuário.'
-  );
-  return {
-    ...state,
-    step: 'locked',
-    isEditUnlocked: false,
-    errorMessage: null,
-    pendingTargetDescription: null,
-    attemptHistory,
-  };
-}
-
-export function submitRestrictionsCredentials(
-  state: RestrictionsAccessState,
+/**
+ * Cadastra o administrador inicial da Central quando ainda não há credencial definida.
+ */
+export async function setupControlCenterAdmin(
   username: string,
   password: string
-): { granted: boolean; nextState: RestrictionsAccessState } {
-  if (state.step !== 'step2_authentication') {
+): Promise<{
+  ok: boolean;
+  token?: string;
+  adminUsername?: string;
+  requiresSetup?: boolean;
+  attemptHistory?: RestrictionsAccessAttempt[];
+  error?: string;
+}> {
+  const resp = await fetch('/api/restrictions-control/auth/setup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok) {
     return {
-      granted: false,
-      nextState: {
-        ...state,
-        isEditUnlocked: false,
-        errorMessage: 'Confirme a Etapa 1 antes de autenticar.',
-      },
+      ok: false,
+      error: data?.error || 'Não foi possível cadastrar o login administrativo.',
     };
   }
-
-  const normalizedUser = username.trim();
-  const ok =
-    constantTimeStringEquals(normalizedUser, EMBEDDED_USERNAME) &&
-    constantTimeStringEquals(password, EMBEDDED_PASSWORD);
-
-  if (ok) {
-    const target = state.pendingTargetDescription || 'Código central das restrições';
-    const attemptHistory = recordAttempt(
-      state,
-      normalizedUser,
-      'granted',
-      `Acesso local autorizado para edição (${target}).`
-    );
-    return {
-      granted: true,
-      nextState: {
-        ...state,
-        step: 'step3_unlocked',
-        isEditUnlocked: true,
-        errorMessage: null,
-        unlockedAtIso: new Date().toLocaleTimeString('pt-BR'),
-        attemptHistory,
-      },
-    };
-  }
-
-  const safeUser = normalizedUser || '(vazio)';
-  const attemptHistory = recordAttempt(
-    state,
-    safeUser,
-    'denied',
-    `Acesso negado: credenciais locais incorretas para '${safeUser}'.`
-  );
   return {
-    granted: false,
-    nextState: {
-      ...state,
-      step: 'step2_authentication',
-      isEditUnlocked: false,
-      failedAttemptsCount: state.failedAttemptsCount + 1,
-      errorMessage: RESTRICTIONS_ACCESS_DENIED_MESSAGE,
-      attemptHistory,
-    },
+    ok: true,
+    token: data.token,
+    adminUsername: data.adminUsername,
+    attemptHistory: Array.isArray(data.attemptHistory) ? data.attemptHistory : [],
   };
 }
 
-export function lockRestrictionsEditSession(
-  state: RestrictionsAccessState,
-  reason = 'Sessão de edição de restrições encerrada.'
-): RestrictionsAccessState {
-  if (!state.isEditUnlocked && state.step === 'locked') {
-    return state;
+/**
+ * Autentica o administrador e retorna um token Bearer em memória para a sessão.
+ */
+export async function loginControlCenterAdmin(
+  username: string,
+  password: string
+): Promise<{
+  ok: boolean;
+  token?: string;
+  adminUsername?: string;
+  requiresSetup?: boolean;
+  attemptHistory?: RestrictionsAccessAttempt[];
+  error?: string;
+}> {
+  const resp = await fetch('/api/restrictions-control/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok) {
+    return {
+      ok: false,
+      requiresSetup: Boolean(data?.requiresSetup),
+      attemptHistory: Array.isArray(data?.attemptHistory) ? data.attemptHistory : undefined,
+      error: data?.error || 'Acesso negado: usuário ou senha inválidos.',
+    };
   }
-  const attemptHistory = state.isEditUnlocked
-    ? recordAttempt(state, EMBEDDED_USERNAME, 'session_ended', reason)
-    : state.attemptHistory;
   return {
-    ...state,
-    step: 'locked',
-    isEditUnlocked: false,
-    errorMessage: null,
-    unlockedAtIso: null,
-    pendingTargetDescription: null,
-    attemptHistory,
+    ok: true,
+    token: data.token,
+    adminUsername: data.adminUsername,
+    attemptHistory: Array.isArray(data.attemptHistory) ? data.attemptHistory : [],
+  };
+}
+
+/**
+ * Encerra a sessão administrativa ativa no servidor.
+ */
+export async function logoutControlCenterAdmin(
+  token?: string | null
+): Promise<{ attemptHistory: RestrictionsAccessAttempt[] }> {
+  const resp = await fetch('/api/restrictions-control/auth/logout', {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+  });
+  const data = await resp.json().catch(() => ({}));
+  return {
+    attemptHistory: Array.isArray(data?.attemptHistory) ? data.attemptHistory : [],
+  };
+}
+
+/**
+ * Carrega os dois módulos independentes (Área A: Motor de Geração, Área B: Motor de Máscaras).
+ */
+export async function fetchControlCenterModules(token: string): Promise<{
+  generation: ControlCenterModuleArea;
+  mask: ControlCenterModuleArea;
+}> {
+  const resp = await fetch('/api/restrictions-control/modules', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (resp.status === 401) {
+    throw new Error('AUTH_REQUIRED');
+  }
+  if (!resp.ok || !data?.ok) {
+    throw new Error(data?.error || 'Erro ao carregar Módulos 1 e 2 da Central.');
+  }
+  return {
+    generation: data.generation,
+    mask: data.mask,
+  };
+}
+
+/**
+ * Salva e recarrega ao vivo um dos dois módulos na Central de Controle das Restrições.
+ */
+export async function saveControlCenterModule(
+  token: string,
+  moduleKey: 'generation' | 'mask',
+  code: string,
+  reason: string
+): Promise<{ ok: boolean; message: string; sha256?: string }> {
+  const resp = await fetch('/api/restrictions-control/save', {
+    method: 'POST',
+    headers: buildAdminAuthHeaders(token),
+    body: JSON.stringify({ moduleKey, code, reason }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (resp.status === 401) {
+    throw new Error('AUTH_REQUIRED');
+  }
+  if (!resp.ok || !data?.ok) {
+    throw new Error(data?.error || 'Falha ao validar/salvar módulo.');
+  }
+  return {
+    ok: true,
+    message: data.message || 'Alterações salvas e aplicadas.',
+    sha256: data.sha256,
+  };
+}
+
+/**
+ * Restaura o código original ou uma versão anterior de backup de um dos dois módulos.
+ */
+export async function rollbackControlCenterModule(
+  token: string,
+  moduleKey: 'generation' | 'mask',
+  versionId?: string
+): Promise<{ ok: boolean; message: string }> {
+  const resp = await fetch('/api/restrictions-control/rollback', {
+    method: 'POST',
+    headers: buildAdminAuthHeaders(token),
+    body: JSON.stringify({ moduleKey, versionId }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (resp.status === 401) {
+    throw new Error('AUTH_REQUIRED');
+  }
+  if (!resp.ok || !data?.ok) {
+    throw new Error(data?.error || 'Falha ao restaurar versão do módulo.');
+  }
+  return {
+    ok: true,
+    message: data.message || 'Código restaurado e recarregado.',
   };
 }

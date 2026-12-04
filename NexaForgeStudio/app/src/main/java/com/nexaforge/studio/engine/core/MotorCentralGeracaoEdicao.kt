@@ -2,6 +2,7 @@ package com.nexaforge.studio.engine.core
 
 import android.content.Context
 import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
+import com.nexaforge.studio.core.diagnostics.DiagnosticSeverity
 import com.nexaforge.studio.core.storage.PrivateImageStorage
 import com.nexaforge.studio.domain.model.BackendParameterLimits
 import com.nexaforge.studio.domain.model.EngineCapabilities
@@ -14,7 +15,7 @@ import com.nexaforge.studio.domain.model.ProjectRecord
 import com.nexaforge.studio.domain.model.SelectionPackage
 import com.nexaforge.studio.engine.generation.GenerationRequestMapper
 import com.nexaforge.studio.engine.generation.ImageGenerationEngine
-import com.nexaforge.studio.engine.generation.MappedGenerationInput
+import com.nexaforge.studio.engine.generation.MappedGenerationPayload
 import com.nexaforge.studio.engine.generation.MnnModelStore
 import com.nexaforge.studio.engine.orchestration.AiPipelineCoordinator
 import com.nexaforge.studio.engine.orchestration.AiPipelineStage
@@ -389,7 +390,7 @@ class MotorCentralGeracaoEdicao(
         scheduler: String,
         denoiseStrength: Float,
         maxCpuEdgePx: Int = 512
-    ): MappedGenerationInput {
+    ): MappedGenerationPayload {
         return requestMapper.map(
             projectId = projectId,
             modelId = modelId,
@@ -422,7 +423,9 @@ class MotorCentralGeracaoEdicao(
      */
     suspend fun executeGeneration(
         input: GenerationRequest,
-        onProgress: (GenerationProgress) -> Unit = {}
+        onProgress: (GenerationProgress) -> Unit = {},
+        isSecondAiPass: Boolean = false,
+        contextNote: String = ""
     ): GenerationResult {
         val activeGenerator = requireNotNull(generator) {
             "ImageGenerationEngine não conectado ao Motor Central."
@@ -438,7 +441,10 @@ class MotorCentralGeracaoEdicao(
                 activeProfile = snapshotState,
                 workspacePolicy = workspacePolicy,
                 promptPositive = input.promptPositive,
-                promptNegative = input.promptNegative
+                promptNegative = input.promptNegative,
+                hasPreEncodedMask = input.maskBase64.isNotBlank(),
+                requireFilesOnDisk = input.maskBase64.isBlank() && input.selection?.masks?.isNotEmpty() == true,
+                requireApprovalSeal = true
             )
         } catch (e: IllegalArgumentException) {
             AppDiagnosticsCenter.reportRuleBlock(
@@ -454,7 +460,11 @@ class MotorCentralGeracaoEdicao(
         }
 
         // Passo 2: Avaliação centralizada via Módulo 1 (Geração) + Módulo 2 (Máscaras)
-        val restrictionEval = evaluateGenerationRequest(input)
+        val restrictionEval = evaluateGenerationRequest(
+            request = input,
+            isSecondAiPass = isSecondAiPass,
+            contextNote = contextNote
+        )
         if (!restrictionEval.allowed) {
             coordinator.markStage(AiPipelineStage.ERROR)
             val reason = restrictionEval.blockingReason
@@ -1113,27 +1123,50 @@ class MotorCentralGeracaoEdicao(
         }
 
         // 1. Execução do MÓDULO 1 — Motor de Geração e suas Restrições
-        val generationEval = generationRestrictionsEngine.evaluateBeforeGeneration(
-            request = request,
-            activeProfile = profile,
-            isSecondAiPass = isSecondAiPass,
-            contextNote = contextNote
-        )
-        warnings += generationEval.warnings
-        if (generationEval.failureSummaryReport.isNotBlank()) {
-            failedReports += generationEval.failureSummaryReport
-        }
-        if (!generationEval.allowed) {
-            return RestrictionEvaluationResult(
-                allowed = false,
-                profileId = profile.profileId,
-                rulesVersion = profile.version,
-                blockingReason = generationEval.blockingReason,
-                triggeredRuleId = generationEval.triggeredRuleId ?: generationEval.triggeredCheckId,
-                warnings = warnings.distinct(),
-                failedCheckReports = failedReports,
-                failureSummaryReport = failedReports.joinToString("\n\n")
+        val generationEval = try {
+            generationRestrictionsEngine.evaluateBeforeGeneration(
+                request = request,
+                activeProfile = profile,
+                isSecondAiPass = isSecondAiPass,
+                contextNote = contextNote
             )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val errMsg = t.message ?: t.javaClass.simpleName
+            val failNote = "=== RELATÓRIO DE FALHA DO MÓDULO 1 (GERAÇÃO) ===\nO Módulo 1 falhou durante evaluateBeforeGeneration e a execução prosseguiu conforme política de resiliência: $errMsg"
+            failedReports += failNote
+            warnings += "Módulo 1 (Motor de Geração) falhou internamente e foi registrado no relatório: $errMsg"
+            AppDiagnosticsCenter.reportError(
+                title = "Falha interna no Módulo 1 (Motor de Geração)",
+                whereHappened = "MotorCentralGeracaoEdicao.evaluateGenerationRequest -> GenerationRestrictionsEngine",
+                moment = "Avaliação pré-inferência (${request.mode.wireValue})",
+                whatCaused = errMsg,
+                triggeringCall = "MotorCentralGeracaoEdicao.evaluateGenerationRequest(mode=${request.mode.wireValue})",
+                throwable = t,
+                whyOverride = "O módulo de segurança falhou ao concluir uma verificação; a operação continuou e a falha foi adicionada ao relatório.",
+                severity = DiagnosticSeverity.ERROR,
+                showPopup = false
+            )
+            null
+        }
+        if (generationEval != null) {
+            warnings += generationEval.warnings
+            if (generationEval.failureSummaryReport.isNotBlank()) {
+                failedReports += generationEval.failureSummaryReport
+            }
+            if (!generationEval.allowed) {
+                return RestrictionEvaluationResult(
+                    allowed = false,
+                    profileId = profile.profileId,
+                    rulesVersion = profile.version,
+                    blockingReason = generationEval.blockingReason,
+                    triggeredRuleId = generationEval.triggeredRuleId ?: generationEval.triggeredCheckId,
+                    warnings = warnings.distinct(),
+                    failedCheckReports = failedReports,
+                    failureSummaryReport = failedReports.joinToString("\n\n")
+                )
+            }
         }
 
         // 2. Execução do MÓDULO 2 — Motor de Máscaras e suas Restrições
@@ -1146,33 +1179,58 @@ class MotorCentralGeracaoEdicao(
             } else {
                 MaskRestrictionStage.PRE_INPAINT_OR_GENERATION
             }
-            val maskEval = maskRestrictionsEngine.evaluate(
-                stage = maskStage,
-                mode = request.mode,
-                selection = request.selection,
-                originalImagePath = request.inputImagePath,
-                promptPositive = request.promptPositive,
-                promptNegative = request.promptNegative,
-                targetRegionIds = targetRegionIds,
-                activeProfile = profile,
-                workspacePolicy = workspacePolicy,
-                requireFilesOnDisk = request.selection?.masks?.isNotEmpty() == true
-            )
-            warnings += maskEval.warnings
-            if (maskEval.failureSummaryReport.isNotBlank()) {
-                failedReports += maskEval.failureSummaryReport
-            }
-            if (!maskEval.allowed) {
-                return RestrictionEvaluationResult(
-                    allowed = false,
-                    profileId = profile.profileId,
-                    rulesVersion = profile.version,
-                    blockingReason = maskEval.blockingReason,
-                    triggeredRuleId = maskEval.triggeredRuleId ?: maskEval.triggeredCheckId,
-                    warnings = warnings.distinct(),
-                    failedCheckReports = failedReports,
-                    failureSummaryReport = failedReports.joinToString("\n\n")
+            val maskEval = try {
+                maskRestrictionsEngine.evaluate(
+                    stage = maskStage,
+                    mode = request.mode,
+                    selection = request.selection,
+                    originalImagePath = request.inputImagePath,
+                    promptPositive = request.promptPositive,
+                    promptNegative = request.promptNegative,
+                    targetRegionIds = targetRegionIds,
+                    activeProfile = profile,
+                    workspacePolicy = workspacePolicy,
+                    requireFilesOnDisk = false,
+                    hasPreEncodedMask = request.maskBase64.isNotBlank(),
+                    requireApprovalSeal = (request.selection?.approvalSealSha256?.isNotBlank() == true)
                 )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val errMsg = t.message ?: t.javaClass.simpleName
+                val failNote = "=== RELATÓRIO DE FALHA DO MÓDULO 2 (MÁSCARAS) ===\nO Módulo 2 falhou durante evaluate (${maskStage.displayName}) e a execução prosseguiu conforme política de resiliência: $errMsg"
+                failedReports += failNote
+                warnings += "Módulo 2 (Motor de Máscaras) falhou internamente e foi registrado no relatório: $errMsg"
+                AppDiagnosticsCenter.reportError(
+                    title = "Falha interna no Módulo 2 (Motor de Máscaras)",
+                    whereHappened = "MotorCentralGeracaoEdicao.evaluateGenerationRequest -> MaskRestrictionsEngine",
+                    moment = "Avaliação de máscaras (${maskStage.displayName})",
+                    whatCaused = errMsg,
+                    triggeringCall = "MotorCentralGeracaoEdicao.evaluateGenerationRequest(mode=${request.mode.wireValue})",
+                    throwable = t,
+                    whyOverride = "O módulo de máscaras falhou ao concluir uma verificação; a operação continuou e a falha foi adicionada ao relatório.",
+                    severity = DiagnosticSeverity.ERROR,
+                    showPopup = false
+                )
+                null
+            }
+            if (maskEval != null) {
+                warnings += maskEval.warnings
+                if (maskEval.failureSummaryReport.isNotBlank()) {
+                    failedReports += maskEval.failureSummaryReport
+                }
+                if (!maskEval.allowed) {
+                    return RestrictionEvaluationResult(
+                        allowed = false,
+                        profileId = profile.profileId,
+                        rulesVersion = profile.version,
+                        blockingReason = maskEval.blockingReason,
+                        triggeredRuleId = maskEval.triggeredRuleId ?: maskEval.triggeredCheckId,
+                        warnings = warnings.distinct(),
+                        failedCheckReports = failedReports,
+                        failureSummaryReport = failedReports.joinToString("\n\n")
+                    )
+                }
             }
         }
 

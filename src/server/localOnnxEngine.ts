@@ -126,7 +126,9 @@ function checkFiles(baseDir: string, relFiles: string[]): string[] {
     const full = path.join(baseDir, rel);
     try {
       const stat = fs.statSync(full);
-      if (!stat.isFile() || stat.size <= 1024) {
+      // Arquivos de configuração/vocabulário JSON e TXT (ex.: scheduler_config.json = 763 B) são legítimos acima de 32 bytes
+      const minBytes = rel.endsWith('.json') || rel.endsWith('.txt') ? 32 : 1024;
+      if (!stat.isFile() || stat.size <= minBytes) {
         missing.push(path.relative(ROOT_DIR, full));
       }
     } catch {

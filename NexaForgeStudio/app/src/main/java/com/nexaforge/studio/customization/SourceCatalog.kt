@@ -396,6 +396,30 @@ object SourceCatalog {
         // CATEGORIA 3: FUNÇÕES
         // =========================================================================
         CatalogFileEntry(
+            relativePath = "app/src/main/java/com/nexaforge/studio/engine/restrictions/GenerationRestrictionsEngine.kt",
+            displayName = "GenerationRestrictionsEngine.kt",
+            module = SourceModule.FUNCOES,
+            language = SourceLanguage.KOTLIN,
+            purpose = "MÓDULO 1 — Motor de Geração e suas Restrições (prompts +/-, proteção infantil/sexual/não consensual/pessoas reais/fraude e pré-inferência).",
+            reloadNature = ReloadNature.REQUIRES_APK_REBUILD,
+            dependencies = listOf("GenerationModels.kt", "MotorCentralGeracaoEdicao.kt", "AppDiagnosticsCenter.kt"),
+            callers = listOf("MotorCentralGeracaoEdicao.kt", "CustomizationViewModel.kt"),
+            isProtectedCore = true,
+            defaultContent = "// Carregado do asset real GenerationRestrictionsEngine.kt"
+        ),
+        CatalogFileEntry(
+            relativePath = "app/src/main/java/com/nexaforge/studio/engine/restrictions/MaskRestrictionsEngine.kt",
+            displayName = "MaskRestrictionsEngine.kt",
+            module = SourceModule.FUNCOES,
+            language = SourceLanguage.KOTLIN,
+            purpose = "MÓDULO 2 — Motor de Máscaras e suas Restrições (seleção, aprovação SHA-256, regiões, pessoas/menores, original vs pretendido, pré-INPAINT).",
+            reloadNature = ReloadNature.REQUIRES_APK_REBUILD,
+            dependencies = listOf("SelectionModels.kt", "GenerationModels.kt", "AppDiagnosticsCenter.kt"),
+            callers = listOf("MotorCentralGeracaoEdicao.kt", "AiPipelineCoordinator.kt", "SegmentationRepository.kt", "GenerationRequestMapper.kt", "MnnGenerationAdapter.kt", "CustomizationViewModel.kt"),
+            isProtectedCore = true,
+            defaultContent = "// Carregado do asset real MaskRestrictionsEngine.kt"
+        ),
+        CatalogFileEntry(
             relativePath = "app/src/main/java/com/nexaforge/studio/engine/image_processing/ImageImportAndEditProcessor.kt",
             displayName = "ImageImportAndEditProcessor.kt",
             module = SourceModule.FUNCOES,

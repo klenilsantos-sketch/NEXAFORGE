@@ -7,6 +7,10 @@ import com.nexaforge.studio.domain.model.MaskEdit
 import com.nexaforge.studio.domain.model.MaskEditOperation
 import com.nexaforge.studio.domain.model.ProjectRecord
 import com.nexaforge.studio.domain.model.SelectionPackage
+import com.nexaforge.studio.engine.core.RestrictionProfileId
+import com.nexaforge.studio.engine.core.RestrictionProfileState
+import com.nexaforge.studio.engine.core.WorkspaceRulesPolicy
+import com.nexaforge.studio.engine.restrictions.MaskRestrictionsEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -19,7 +23,14 @@ class SegmentationRepository(
     private val segmentationEngine: SegmentationEngine,
     private val projectRepository: ProjectRepository,
     private val maskRefinementEngine: MaskRefinementEngine? = null,
-    private val privateImageStorage: PrivateImageStorage? = null
+    private val privateImageStorage: PrivateImageStorage? = null,
+    private val maskRestrictionsEngine: MaskRestrictionsEngine = MaskRestrictionsEngine(),
+    private val profileStateProvider: () -> RestrictionProfileState = {
+        RestrictionProfileState(profileId = RestrictionProfileId.FAMILIAR, rules = emptyList())
+    },
+    private val workspacePolicyProvider: () -> WorkspaceRulesPolicy = {
+        WorkspaceRulesPolicy(activeProfileId = RestrictionProfileId.FAMILIAR, requireExifOrientationFix = true)
+    }
 ) {
     fun inspectCapabilities(): SegmentationCapabilityReport =
         segmentationEngine.inspectCapabilities()
@@ -104,8 +115,18 @@ class SegmentationRepository(
         val targetMask = currentPackage.masks.firstOrNull { it.regionId == regionId }
             ?: throw IllegalArgumentException("Região '$regionId' não encontrada.")
 
-        require(!targetMask.locked && targetMask.editable) {
-            "A região '${targetMask.label}' está bloqueada. Desbloqueie antes de editar."
+        // Validação centralizada pelo Módulo 2 (Motor de Máscaras e suas Restrições)
+        val editEval = maskRestrictionsEngine.evaluateBeforeManualEdit(
+            selection = currentPackage,
+            regionId = regionId,
+            operation = operation,
+            activeProfile = profileStateProvider(),
+            workspacePolicy = workspacePolicyProvider(),
+            promptPositive = currentPackage.requestedPromptSummary,
+            requireFilesOnDisk = true
+        )
+        require(editEval.allowed) {
+            editEval.blockingReason ?: "Edição manual bloqueada pelo Motor de Máscaras (Módulo 2)."
         }
 
         val maskFile = File(targetMask.maskPath)
@@ -182,6 +203,16 @@ class SegmentationRepository(
         val refiner = requireNotNull(maskRefinementEngine) {
             "Refinador IA 2 não configurado."
         }
+        // Validação obrigatória pré-refino IA 2 no Módulo 2 (Motor de Máscaras)
+        val refineEval = maskRestrictionsEngine.evaluateBeforeIa2Refinement(
+            selection = currentPackage,
+            activeProfile = profileStateProvider(),
+            workspacePolicy = workspacePolicyProvider(),
+            requireFilesOnDisk = true
+        )
+        require(refineEval.allowed) {
+            refineEval.blockingReason ?: "Refinamento IA 2 bloqueado pelo Motor de Máscaras (Módulo 2)."
+        }
         val report = refiner.refine(currentPackage, options)
         persistPackageToProject(project, report.afterPackage, approved = false)
         return report
@@ -204,22 +235,16 @@ class SegmentationRepository(
         project: ProjectRecord,
         selectionPackage: SelectionPackage
     ): SelectionPackage {
-        val contractErrors = selectionPackage.validateContract()
-        require(contractErrors.isEmpty()) {
-            "Pacote de seleção inválido para aprovação: ${contractErrors.joinToString("; ")}"
-        }
-        require(selectionPackage.masks.isNotEmpty()) {
-            "Nenhuma máscara encontrada para aprovação."
-        }
-        val hasEditableTarget = selectionPackage.masks.any { !it.locked && it.editable }
-        require(hasEditableTarget) {
-            "Todas as regiões estão bloqueadas ou não editáveis. Desbloqueie ao menos uma região alvo antes de aprovar."
-        }
-        selectionPackage.masks.forEach { mask ->
-            val f = File(mask.maskPath)
-            require(f.exists() && f.isFile && f.length() > 0L) {
-                "Arquivo da máscara '${mask.label}' não encontrado em disco (${mask.maskPath})."
-            }
+        // Validação unificada de aprovação, regiões editáveis, integridade e proteção via Módulo 2
+        val approvalEval = maskRestrictionsEngine.evaluateBeforeApproval(
+            selection = selectionPackage,
+            activeProfile = profileStateProvider(),
+            workspacePolicy = workspacePolicyProvider(),
+            promptPositive = selectionPackage.requestedPromptSummary,
+            requireFilesOnDisk = true
+        )
+        require(approvalEval.allowed) {
+            approvalEval.blockingReason ?: "Aprovação bloqueada pelo Motor de Máscaras (Módulo 2)."
         }
         val approved = selectionPackage.withSafeApproval(includeDiskFileHashes = true)
         persistPackageToProject(project, approved, approved = true)

@@ -249,13 +249,6 @@ class SelectionViewModel(
         val regionId = _uiState.value.selectedRegionId ?: pkg.masks.firstOrNull()?.regionId ?: return
         val targetMask = pkg.masks.firstOrNull { it.regionId == regionId } ?: return
 
-        if (targetMask.locked || !targetMask.editable) {
-            _uiState.update {
-                it.copy(feedbackMessage = "Região '${targetMask.label}' está bloqueada. Desbloqueie para editar.")
-            }
-            return
-        }
-
         activeJob?.cancel()
         activeJob = viewModelScope.launch {
             _uiState.update {

@@ -11,6 +11,11 @@ import com.nexaforge.studio.domain.model.GenerationRequest
 import com.nexaforge.studio.domain.model.PreservedVsEditedComparison
 import com.nexaforge.studio.domain.model.RegionMask
 import com.nexaforge.studio.domain.model.SelectionPackage
+import com.nexaforge.studio.engine.core.RestrictionProfileId
+import com.nexaforge.studio.engine.core.RestrictionProfileState
+import com.nexaforge.studio.engine.core.WorkspaceRulesPolicy
+import com.nexaforge.studio.engine.restrictions.MaskRestrictionStage
+import com.nexaforge.studio.engine.restrictions.MaskRestrictionsEngine
 import com.nexaforge.studio.engine.segmentation.BitmapMaskCodec
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -45,7 +50,9 @@ data class MappedGenerationPayload(
  *   em bitmap RGB opaco em escala de cinza (branco = editar, preto = preservar),
  *   compatível com `RequestParser.hpp`.
  */
-class GenerationRequestMapper {
+class GenerationRequestMapper(
+    private val maskRestrictionsEngine: MaskRestrictionsEngine = MaskRestrictionsEngine()
+) {
 
     fun map(
         projectId: String,
@@ -64,14 +71,33 @@ class GenerationRequestMapper {
         seed: Long,
         scheduler: String,
         denoiseStrength: Float,
-        maxCpuEdgePx: Int = 512
+        maxCpuEdgePx: Int = 512,
+        activeProfile: RestrictionProfileState? = null,
+        workspacePolicy: WorkspaceRulesPolicy? = null
     ): MappedGenerationPayload {
-        if (selection != null) {
-            val approvalErrors = selection.verifySafeApproval(
-                requireFilesOnDisk = selection.masks.isNotEmpty()
+        if (selection != null || mode == GenerationMode.INPAINT) {
+            val resolvedProfile = activeProfile ?: RestrictionProfileState(
+                profileId = RestrictionProfileId.FAMILIAR,
+                rules = emptyList()
             )
-            require(approvalErrors.isEmpty()) {
-                "A seleção precisa ser aprovada de forma íntegra antes da geração: ${approvalErrors.joinToString("; ")}"
+            val resolvedPolicy = workspacePolicy ?: WorkspaceRulesPolicy(
+                activeProfileId = resolvedProfile.profileId,
+                requireExifOrientationFix = false
+            )
+            val maskEval = maskRestrictionsEngine.evaluate(
+                stage = MaskRestrictionStage.PRE_INPAINT_OR_GENERATION,
+                mode = mode,
+                selection = selection,
+                originalImagePath = inputImagePath ?: selection?.originalImagePath,
+                promptPositive = promptPositive,
+                promptNegative = promptNegative,
+                targetRegionIds = targetRegionIds,
+                activeProfile = resolvedProfile,
+                workspacePolicy = resolvedPolicy,
+                requireFilesOnDisk = selection?.masks?.isNotEmpty() == true
+            )
+            require(maskEval.allowed) {
+                maskEval.blockingReason ?: "Seleção ou máscara recusada pelo Motor de Máscaras (Módulo 2)."
             }
         }
 

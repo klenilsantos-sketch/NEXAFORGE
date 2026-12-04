@@ -2,6 +2,14 @@ package com.nexaforge.studio.engine.orchestration
 
 import com.nexaforge.studio.domain.model.GenerationMode
 import com.nexaforge.studio.domain.model.SelectionPackage
+import com.nexaforge.studio.engine.core.EditableRestrictionRule
+import com.nexaforge.studio.engine.core.RestrictionProfileId
+import com.nexaforge.studio.engine.core.RestrictionProfileState
+import com.nexaforge.studio.engine.core.RuleScope
+import com.nexaforge.studio.engine.core.ViolationAction
+import com.nexaforge.studio.engine.core.WorkspaceRulesPolicy
+import com.nexaforge.studio.engine.restrictions.MaskRestrictionStage
+import com.nexaforge.studio.engine.restrictions.MaskRestrictionsEngine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,36 +25,66 @@ enum class AiPipelineStage {
 /**
  * Coordenador central do pipeline de IA (Manual 2 Seções 3, 10, 15 e 16).
  * - Controla a sequência obrigatória: IA 1 / IA 2 -> aprovação explícita -> Geração.
+ * - Delega TODA validação de máscaras/seleções para o Módulo 2 ([MaskRestrictionsEngine]).
  * - Garante exclusividade de memória via `EngineResourceManager` antes de iniciar geração pesada.
  */
 class AiPipelineCoordinator(
-    private val resourceManager: EngineResourceManager
+    private val resourceManager: EngineResourceManager,
+    private val maskRestrictionsEngine: MaskRestrictionsEngine = MaskRestrictionsEngine()
 ) {
     private val _stage = MutableStateFlow(AiPipelineStage.IDLE)
     val stage: StateFlow<AiPipelineStage> = _stage.asStateFlow()
 
+    /**
+     * Valida a seleção/máscara antes da geração consultando exclusivamente o Módulo 2 ([MaskRestrictionsEngine]).
+     * Mantém os parâmetros extras opcionais para compatibilidade com chamadas legadas e completas.
+     */
     fun assertSelectionApprovedForGeneration(
         selection: SelectionPackage?,
-        mode: GenerationMode
+        mode: GenerationMode,
+        activeProfile: RestrictionProfileState = defaultFamiliarProfileState(),
+        workspacePolicy: WorkspaceRulesPolicy = WorkspaceRulesPolicy(
+            activeProfileId = activeProfile.profileId,
+            requireExifOrientationFix = false
+        ),
+        promptPositive: String = "",
+        promptNegative: String = "",
+        targetRegionIds: Set<String> = emptySet()
     ) {
-        if (selection != null) {
-            val errors = selection.verifySafeApproval(
-                requireFilesOnDisk = selection.masks.isNotEmpty()
+        if (selection == null && mode != GenerationMode.INPAINT) {
+            return
+        }
+        val eval = maskRestrictionsEngine.evaluate(
+            stage = MaskRestrictionStage.PRE_INPAINT_OR_GENERATION,
+            mode = mode,
+            selection = selection,
+            originalImagePath = selection?.originalImagePath,
+            promptPositive = promptPositive,
+            promptNegative = promptNegative,
+            targetRegionIds = targetRegionIds,
+            activeProfile = activeProfile,
+            workspacePolicy = workspacePolicy,
+            requireFilesOnDisk = selection?.masks?.isNotEmpty() == true
+        )
+        require(eval.allowed) {
+            eval.blockingReason ?: "Validação de seleção/máscara recusada pelo Módulo 2."
+        }
+    }
+
+    private fun defaultFamiliarProfileState(): RestrictionProfileState {
+        return RestrictionProfileState(
+            profileId = RestrictionProfileId.FAMILIAR,
+            rules = listOf(
+                EditableRestrictionRule(
+                    id = "rule_face_lock_required",
+                    title = "Preservação obrigatória de rosto detectado",
+                    description = "Exige máscara facial bloqueada em inpaint.",
+                    scope = RuleScope.INPUT_AND_MASK,
+                    violationAction = ViolationAction.BLOCK_EXECUTION,
+                    enabled = false
+                )
             )
-            require(errors.isEmpty()) {
-                "Aprovação manual inválida ou ausente: ${errors.joinToString("; ")}"
-            }
-        }
-        if (mode == GenerationMode.INPAINT) {
-            require(selection != null && selection.approved) {
-                "O modo inpaint exige uma seleção aprovada manualmente pelo usuário."
-            }
-            if (selection.masks.isNotEmpty()) {
-                require(selection.masks.any { !it.locked && it.editable }) {
-                    "O modo inpaint exige ao menos uma região desbloqueada e editável."
-                }
-            }
-        }
+        )
     }
 
     suspend fun <T> withGenerationLock(

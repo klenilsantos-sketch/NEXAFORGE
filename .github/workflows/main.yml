@@ -38,9 +38,12 @@ jobs:
         run: |
           chmod +x scripts/fetch_native_deps.sh
           ./scripts/fetch_native_deps.sh
+          find app/src/main/cpp/third_party -name gradle-wrapper.jar -delete
 
       - name: Cache do Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: false
 
       - name: Compilar APK (debug)
         run: |

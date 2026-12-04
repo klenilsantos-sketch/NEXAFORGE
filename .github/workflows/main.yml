@@ -15,6 +15,7 @@ jobs:
   build:
     name: Gerar APK Android
     runs-on: ubuntu-latest
+    timeout-minutes: 90
 
     steps:
       - name: Baixar codigo do repositorio
@@ -28,23 +29,46 @@ jobs:
 
       - name: Configurar Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platform-tools
+            platforms;android-35
+            build-tools;35.0.0
+            cmake;3.22.1
+            ndk;27.0.12077973
 
       - name: Preparar Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Verificar projeto Android
+      - name: Verificar estrutura do NexaForge
         working-directory: NexaForgeStudio
         run: |
-          echo "Verificando arquivos do projeto..."
-          test -f settings.gradle.kts -o -f settings.gradle
-          test -f app/build.gradle.kts -o -f app/build.gradle
+          echo "Verificando estrutura do projeto..."
+
+          test -f settings.gradle.kts
+          test -f build.gradle.kts
+          test -f app/build.gradle.kts
           test -f gradle/wrapper/gradle-wrapper.properties
           test -f gradlew
+          test -f app/src/main/cpp/CMakeLists.txt
+
+          echo "Verificando bibliotecas nativas ARM64..."
+          test -f app/src/main/jniLibs/arm64-v8a/libMNN.so
+          test -f app/src/main/jniLibs/arm64-v8a/libstable_diffusion_core.so
+
           chmod +x gradlew
+
+          echo "Estrutura e bibliotecas verificadas."
 
       - name: Compilar APK Debug
         working-directory: NexaForgeStudio
-        run: ./gradlew --no-daemon :app:assembleDebug
+        run: |
+          ./gradlew --no-daemon --stacktrace :app:assembleDebug
+
+      - name: Verificar APK gerado
+        run: |
+          find NexaForgeStudio/app/build/outputs/apk/debug \
+            -type f -name "*.apk" -print
 
       - name: Disponibilizar APK para download
         uses: actions/upload-artifact@v4

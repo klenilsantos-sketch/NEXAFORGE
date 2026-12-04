@@ -2,6 +2,9 @@
 #define UPSCALER_HPP
 
 #include <MNN/Interpreter.hpp>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <memory>

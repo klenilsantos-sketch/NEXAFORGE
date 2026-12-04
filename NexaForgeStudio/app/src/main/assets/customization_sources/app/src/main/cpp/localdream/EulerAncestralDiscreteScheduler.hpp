@@ -1,8 +1,10 @@
 // EulerAncestralDiscreteScheduler implementation
 // Based on HuggingFace diffusers EulerAncestralDiscreteScheduler
+#include <algorithm>
 #include <cmath>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <xtensor/xadapt.hpp>

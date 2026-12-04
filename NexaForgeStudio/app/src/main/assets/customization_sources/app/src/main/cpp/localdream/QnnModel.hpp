@@ -9,6 +9,8 @@
 #include <Config.hpp>
 #include <QnnSampleApp.hpp>
 #include <QnnTypeMacros.hpp>
+#include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <iostream>

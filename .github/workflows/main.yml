@@ -66,8 +66,33 @@ jobs:
 
       - name: Compilar APK instalável (Debug)
         run: |
+          set -o pipefail
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew assembleDebug --continue --console=plain 2>&1 | tee build.log
+
+      - name: Resumir erros de compilação em caso de falha
+        if: failure()
+        run: |
+          {
+            echo "## Erros de compilação (primeiras 60 linhas)"
+            echo '```text'
+            if [ -f build.log ]; then
+              grep -E '^(e: |.*error:)' build.log \
+                | sed -E "s|(file://)?${GITHUB_WORKSPACE}/NexaForgeStudio/||g; s|(file://)?${GITHUB_WORKSPACE}/||g; s|/home/runner/work/[^/]+/[^/]+/NexaForgeStudio/||g" \
+                | head -n 60 || true
+            else
+              echo "build.log não encontrado."
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Disponibilizar build.log nos Artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: NexaForge-build-log
+          path: NexaForgeStudio/build.log
+          if-no-files-found: ignore
 
       - name: Verificar bibliotecas nativas arm64-v8a no APK
         run: |

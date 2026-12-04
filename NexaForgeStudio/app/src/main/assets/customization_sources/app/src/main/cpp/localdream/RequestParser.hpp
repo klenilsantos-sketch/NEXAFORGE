@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <xtensor/xadapt.hpp>

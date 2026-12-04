@@ -133,7 +133,9 @@ class CustomizationCenterUnitTest {
               "activeProfile": "Cinematográfico",
               "version": 2,
               "editableRules": {
-                "preserveLockedRegions": true
+                "preserveLockedRegions": true,
+                "requireExifOrientationFix": true,
+                "excludePersonalPhotosFromCodeExports": true
               }
             }
         """.trimIndent()
@@ -359,14 +361,16 @@ class CustomizationCenterUnitTest {
             author = "admin25",
             reason = "Backup manual antes de editar restrições"
         )
-        assertTrue(backup.backupId.startsWith("bak_"))
+        assertTrue(backup.backupId.startsWith("bkp_"))
 
         val modified = """
             {
-              "activeProfile": "Editorial",
+              "activeProfile": "Documentário",
               "version": 99,
               "editableRules": {
-                "preserveLockedRegions": true
+                "preserveLockedRegions": true,
+                "requireExifOrientationFix": true,
+                "excludePersonalPhotosFromCodeExports": true
               }
             }
         """.trimIndent()

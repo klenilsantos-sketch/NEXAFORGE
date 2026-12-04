@@ -2,9 +2,12 @@
 #define PIPELINESD15CPU_HPP
 
 #include <MNN/Interpreter.hpp>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "Config.hpp"
 #include "MnnUtils.hpp"

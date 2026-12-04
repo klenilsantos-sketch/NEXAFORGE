@@ -4,9 +4,12 @@
 #include <MNN/Interpreter.hpp>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "Config.hpp"
 #include "MnnUtils.hpp"

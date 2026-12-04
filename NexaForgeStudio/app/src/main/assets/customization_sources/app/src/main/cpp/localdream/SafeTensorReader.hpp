@@ -1,6 +1,7 @@
 #ifndef SAFE_TENSOR_READER_HPP
 #define SAFE_TENSOR_READER_HPP
 
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <map>

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 // FP16 token-embedding lookup table. Either owns a converted vector (when the

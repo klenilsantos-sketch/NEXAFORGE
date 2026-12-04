@@ -91,7 +91,7 @@ class MaskOperationsAndRefinementUnitTest {
 
         val keepHoles = MaskOperations.refineEdgesGuidedByLuminance(
             alpha = alpha,
-            luma = luma,
+            luminance = luma,
             width = w,
             height = h,
             options = MaskRefinementOptions(edgeFeatherRadius = 2, closeHoles = false, cleanIsolatedNoise = false)

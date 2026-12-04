@@ -1,7 +1,7 @@
 name: Gerar APK
 
 on:
-  workflow_dispatch:      # permite rodar pelo botão "Run workflow"
+  workflow_dispatch:
   push:
     branches: [ main ]
 
@@ -23,12 +23,11 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Instalar Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Instalar NDK e CMake
         run: |
-          sdkmanager "ndk;27.0.12077973" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "ndk;27.0.12077973" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Instalar Rust (alvo Android)
         uses: dtolnay/rust-toolchain@stable

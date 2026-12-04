@@ -5,6 +5,7 @@ set -euo pipefail
 # necessárias para compilar libstable_diffusion_core.so com Android NDK + Rust.
 # Executar na raiz de NexaForgeStudio/: ./scripts/fetch_native_deps.sh
 
+export GIT_TERMINAL_PROMPT=0
 TP_DIR="app/src/main/cpp/third_party"
 mkdir -p "$TP_DIR"
 
@@ -14,6 +15,9 @@ clone_if_missing() {
   local dest="$TP_DIR/$name"
   if [ -d "$dest/.git" ] || [ -f "$dest/CMakeLists.txt" ] || [ -d "$dest/include" ]; then
     echo "[OK] $name já presente em $dest"
+    if [ -d "$dest/.git" ] && [ -f "$dest/.gitmodules" ]; then
+      git -C "$dest" submodule update --init --recursive --depth 1
+    fi
   else
     echo "[CLONE] $name <- $url"
     git clone --depth 1 --recursive "$url" "$dest"

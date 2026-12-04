@@ -45,6 +45,7 @@ target_link_libraries(
 set(NEXAFORGE_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 option(NEXAFORGE_FETCH_DEPS "Baixar automaticamente dependências C++ de terceiros via FetchContent" OFF)
 option(NEXAFORGE_BUILD_SD_FROM_SOURCE "Compilar libstable_diffusion_core.so do código-fonte C++ em vez de usar o binário pré-compilado em jniLibs" OFF)
+option(NEXAFORGE_REQUIRE_SD_CORE "Falhar a compilação CMake se libstable_diffusion_core.so não estiver disponível" OFF)
 
 set(NEXAFORGE_PREBUILT_SD_CORE "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libstable_diffusion_core.so")
 if(EXISTS "${NEXAFORGE_PREBUILT_SD_CORE}" AND NOT NEXAFORGE_BUILD_SD_FROM_SOURCE)
@@ -93,15 +94,37 @@ if(NEXAFORGE_HAS_THIRD_PARTY AND NEXAFORGE_CARGO)
     message(STATUS "NexaForge: Construindo executável nativo completo libstable_diffusion_core.so (MNN CPU SD 1.5)")
 
     if(ANDROID)
-        if(NOT DEFINED ANDROID_TOOLCHAIN_ROOT AND DEFINED ANDROID_NDK_ROOT)
-            file(GLOB _prebuilt_toolchains "${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/*")
-            list(GET _prebuilt_toolchains 0 ANDROID_TOOLCHAIN_ROOT)
+        set(_nexaforge_ndk_dir "")
+        if(DEFINED ANDROID_NDK_ROOT AND EXISTS "${ANDROID_NDK_ROOT}")
+            set(_nexaforge_ndk_dir "${ANDROID_NDK_ROOT}")
+        elseif(DEFINED ANDROID_NDK AND EXISTS "${ANDROID_NDK}")
+            set(_nexaforge_ndk_dir "${ANDROID_NDK}")
+        elseif(DEFINED CMAKE_ANDROID_NDK AND EXISTS "${CMAKE_ANDROID_NDK}")
+            set(_nexaforge_ndk_dir "${CMAKE_ANDROID_NDK}")
+        elseif(DEFINED ENV{ANDROID_NDK_ROOT} AND EXISTS "$ENV{ANDROID_NDK_ROOT}")
+            set(_nexaforge_ndk_dir "$ENV{ANDROID_NDK_ROOT}")
+        elseif(DEFINED ENV{ANDROID_NDK_HOME} AND EXISTS "$ENV{ANDROID_NDK_HOME}")
+            set(_nexaforge_ndk_dir "$ENV{ANDROID_NDK_HOME}")
         endif()
-        if(NOT DEFINED ANDROID_NATIVE_API_LEVEL)
-            set(ANDROID_NATIVE_API_LEVEL ${ANDROID_PLATFORM_LEVEL})
+        if((NOT DEFINED ANDROID_TOOLCHAIN_ROOT OR ANDROID_TOOLCHAIN_ROOT STREQUAL "") AND NOT _nexaforge_ndk_dir STREQUAL "")
+            file(GLOB _prebuilt_toolchains "${_nexaforge_ndk_dir}/toolchains/llvm/prebuilt/*")
+            if(_prebuilt_toolchains)
+                list(GET _prebuilt_toolchains 0 ANDROID_TOOLCHAIN_ROOT)
+            endif()
+        endif()
+        if(NOT DEFINED ANDROID_NATIVE_API_LEVEL OR ANDROID_NATIVE_API_LEVEL STREQUAL "")
+            if(DEFINED ANDROID_PLATFORM_LEVEL AND NOT ANDROID_PLATFORM_LEVEL STREQUAL "")
+                set(ANDROID_NATIVE_API_LEVEL "${ANDROID_PLATFORM_LEVEL}")
+            elseif(DEFINED ANDROID_PLATFORM AND ANDROID_PLATFORM MATCHES "android-([0-9]+)")
+                set(ANDROID_NATIVE_API_LEVEL "${CMAKE_MATCH_1}")
+            else()
+                set(ANDROID_NATIVE_API_LEVEL "28")
+            endif()
         endif()
     endif()
 
+    set(MSGPACK_BUILD_DOCS OFF CACHE BOOL "Build msgpack documentation" FORCE)
+    set(MSGPACK_BUILD_TESTS OFF CACHE BOOL "Build msgpack tests" FORCE)
     set(TOKENIZERS_CPP_CARGO_COMMAND "${NEXAFORGE_CARGO}" CACHE STRING "cargo full path" FORCE)
     set(TOKENIZERS_CPP_RUST_FLAGS "--cap-lints=allow" CACHE STRING "" FORCE)
     add_subdirectory("${NEXAFORGE_THIRD_PARTY_DIR}/tokenizers-cpp" tokenizers EXCLUDE_FROM_ALL)
@@ -152,11 +175,29 @@ if(NEXAFORGE_HAS_THIRD_PARTY AND NEXAFORGE_CARGO)
         MNN
         tokenizers_cpp
     )
+
+    if(DEFINED NEXAFORGE_SD_CORE_OUTPUT_DIR AND NOT NEXAFORGE_SD_CORE_OUTPUT_DIR STREQUAL "")
+        add_custom_command(TARGET stable_diffusion_core POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${NEXAFORGE_SD_CORE_OUTPUT_DIR}/${ANDROID_ABI}"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:stable_diffusion_core>"
+                "${NEXAFORGE_SD_CORE_OUTPUT_DIR}/${ANDROID_ABI}/libstable_diffusion_core.so"
+            COMMENT "NexaForge: Copiando libstable_diffusion_core.so para jniLibs de empacotamento"
+        )
+    endif()
 else()
-    message(WARNING
-        "NexaForge: Dependências C++/Rust ausentes para compilar libstable_diffusion_core.so "
-        "(third_party completo=${NEXAFORGE_HAS_THIRD_PARTY}, cargo='${NEXAFORGE_CARGO}'). "
-        "Execute ./scripts/fetch_native_deps.sh e instale rustup + target aarch64-linux-android, "
-        "ou compile com -DNEXAFORGE_FETCH_DEPS=ON.")
+    if(NEXAFORGE_REQUIRE_SD_CORE)
+        message(FATAL_ERROR
+            "NexaForge: Dependências C++/Rust ausentes para compilar libstable_diffusion_core.so "
+            "(third_party completo=${NEXAFORGE_HAS_THIRD_PARTY}, cargo='${NEXAFORGE_CARGO}'). "
+            "Execute ./scripts/fetch_native_deps.sh e instale rustup + target aarch64-linux-android, "
+            "ou compile com -DNEXAFORGE_FETCH_DEPS=ON.")
+    else()
+        message(WARNING
+            "NexaForge: Dependências C++/Rust ausentes para compilar libstable_diffusion_core.so "
+            "(third_party completo=${NEXAFORGE_HAS_THIRD_PARTY}, cargo='${NEXAFORGE_CARGO}'). "
+            "Execute ./scripts/fetch_native_deps.sh e instale rustup + target aarch64-linux-android, "
+            "ou compile com -DNEXAFORGE_FETCH_DEPS=ON.")
+    endif()
 endif()
 endif()

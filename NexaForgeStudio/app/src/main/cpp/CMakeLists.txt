@@ -39,18 +39,13 @@ target_link_libraries(
 # ==============================================================================
 # 2. Motor real Stable Diffusion 1.5 CPU (`libstable_diffusion_core.so`)
 #    Portado de MagicWX (`magicwx_image_backend.cpp`) + Local Dream (`localdream/*.hpp`).
-#    Empacotado como lib*.so em jniLibs e executado via ProcessBuilder pelo
-#    ImageBackendService (`--type sd15cpu --model_dir ... --port ...`).
+#    Compilado como biblioteca compartilhada Android verdadeira (`SHARED`),
+#    empacotado automaticamente pelo AGP em `lib/arm64-v8a/libstable_diffusion_core.so`
+#    e carregado via `System.loadLibrary("stable_diffusion_core")` no ImageBackendService.
 # ==============================================================================
 set(NEXAFORGE_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
-option(NEXAFORGE_FETCH_DEPS "Baixar automaticamente dependências C++ de terceiros via FetchContent" OFF)
-option(NEXAFORGE_BUILD_SD_FROM_SOURCE "Compilar libstable_diffusion_core.so do código-fonte C++ em vez de usar o binário pré-compilado em jniLibs" OFF)
-option(NEXAFORGE_REQUIRE_SD_CORE "Falhar a compilação CMake se libstable_diffusion_core.so não estiver disponível" OFF)
-
-set(NEXAFORGE_PREBUILT_SD_CORE "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libstable_diffusion_core.so")
-if(EXISTS "${NEXAFORGE_PREBUILT_SD_CORE}" AND NOT NEXAFORGE_BUILD_SD_FROM_SOURCE)
-    message(STATUS "NexaForge: Usando motor nativo pré-compilado ${NEXAFORGE_PREBUILT_SD_CORE} (defina -DNEXAFORGE_BUILD_SD_FROM_SOURCE=ON para recompilar do C++).")
-else()
+option(NEXAFORGE_FETCH_DEPS "Baixar automaticamente dependências C++ de terceiros via FetchContent" ON)
+option(NEXAFORGE_REQUIRE_SD_CORE "Falhar a compilação CMake se libstable_diffusion_core.so não puder ser compilada" ON)
 
 set(NEXAFORGE_HAS_THIRD_PARTY TRUE)
 foreach(_dep IN ITEMS cpp-httplib json stb xtl xsimd xtensor xtensor-blas mnn tokenizers-cpp)
@@ -91,7 +86,7 @@ if(NOT NEXAFORGE_CARGO)
 endif()
 
 if(NEXAFORGE_HAS_THIRD_PARTY AND NEXAFORGE_CARGO)
-    message(STATUS "NexaForge: Construindo executável nativo completo libstable_diffusion_core.so (MNN CPU SD 1.5)")
+    message(STATUS "NexaForge: Construindo biblioteca compartilhada nativa libstable_diffusion_core.so (MNN CPU SD 1.5)")
 
     if(ANDROID)
         set(_nexaforge_ndk_dir "")
@@ -140,12 +135,8 @@ if(NEXAFORGE_HAS_THIRD_PARTY AND NEXAFORGE_CARGO)
     set(MNN_SUPPORT_TRANSFORMER_FUSE ON CACHE BOOL "" FORCE)
     add_subdirectory("${NEXAFORGE_THIRD_PARTY_DIR}/mnn" mnn_build EXCLUDE_FROM_ALL)
 
-    add_executable(stable_diffusion_core
+    add_library(stable_diffusion_core SHARED
         stable_diffusion_core.cpp
-    )
-
-    set_target_properties(stable_diffusion_core PROPERTIES
-        OUTPUT_NAME "libstable_diffusion_core.so"
     )
 
     target_include_directories(stable_diffusion_core PRIVATE
@@ -167,7 +158,10 @@ if(NEXAFORGE_HAS_THIRD_PARTY AND NEXAFORGE_CARGO)
         XTENSOR_USE_XSIMD
     )
 
-    target_link_options(stable_diffusion_core PRIVATE "-Wl,-z,max-page-size=16384")
+    target_link_options(stable_diffusion_core PRIVATE
+        "-Wl,-z,max-page-size=16384"
+        "-Wl,--exclude-libs,ALL"
+    )
 
     target_link_libraries(stable_diffusion_core
         android
@@ -175,16 +169,6 @@ if(NEXAFORGE_HAS_THIRD_PARTY AND NEXAFORGE_CARGO)
         MNN
         tokenizers_cpp
     )
-
-    if(DEFINED NEXAFORGE_SD_CORE_OUTPUT_DIR AND NOT NEXAFORGE_SD_CORE_OUTPUT_DIR STREQUAL "")
-        add_custom_command(TARGET stable_diffusion_core POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${NEXAFORGE_SD_CORE_OUTPUT_DIR}/${ANDROID_ABI}"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "$<TARGET_FILE:stable_diffusion_core>"
-                "${NEXAFORGE_SD_CORE_OUTPUT_DIR}/${ANDROID_ABI}/libstable_diffusion_core.so"
-            COMMENT "NexaForge: Copiando libstable_diffusion_core.so para jniLibs de empacotamento"
-        )
-    endif()
 else()
     if(NEXAFORGE_REQUIRE_SD_CORE)
         message(FATAL_ERROR
@@ -199,5 +183,4 @@ else()
             "Execute ./scripts/fetch_native_deps.sh e instale rustup + target aarch64-linux-android, "
             "ou compile com -DNEXAFORGE_FETCH_DEPS=ON.")
     endif()
-endif()
 endif()

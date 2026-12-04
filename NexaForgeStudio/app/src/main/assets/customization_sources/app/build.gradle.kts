@@ -8,6 +8,7 @@ plugins {
 android {
     namespace = "com.nexaforge.studio"
     compileSdk = 35
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = "com.nexaforge.studio"
@@ -25,6 +26,28 @@ android {
         externalNativeBuild {
             cmake {
                 cppFlags += listOf("-std=c++17", "-fexceptions", "-frtti")
+                arguments += listOf("-DNEXAFORGE_REQUIRE_SD_CORE=ON")
+            }
+        }
+    }
+
+    val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+        ?: System.getenv("NEXAFORGE_KEYSTORE_PATH")
+    val hasReleaseKeystore = !releaseKeystorePath.isNullOrBlank() && file(releaseKeystorePath).isFile
+
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                    ?: System.getenv("NEXAFORGE_KEYSTORE_PASSWORD")
+                    ?: ""
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                    ?: System.getenv("NEXAFORGE_KEY_ALIAS")
+                    ?: ""
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+                    ?: System.getenv("NEXAFORGE_KEY_PASSWORD")
+                    ?: ""
             }
         }
     }
@@ -37,6 +60,13 @@ android {
             isMinifyEnabled = false
         }
         release {
+            // Usa keystore de produção quando configurado via GitHub Secrets;
+            // caso contrário usa assinatura debug para manter o APK instalável direto do Actions.
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -72,12 +102,18 @@ android {
 
     packaging {
         jniLibs {
-            // Executável nativo libstable_diffusion_core.so é invocado via ProcessBuilder;
-            // precisa ser extraído em nativeLibraryDir na instalação do APK.
+            // Extrai libMNN.so, libnexaforge_native.so e libstable_diffusion_core.so
+            // em nativeLibraryDir na instalação do APK para carregamento e inspeção.
             useLegacyPackaging = true
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+
+    testOptions {
+        unitTests {
+            isReturnDefaultValues = true
         }
     }
 }

@@ -20,7 +20,6 @@ import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
 import com.nexaforge.studio.domain.model.BackendRuntimeState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -29,10 +28,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.concurrent.TimeUnit
 
 data class BackendProcessStatus(
     val state: BackendRuntimeState = BackendRuntimeState.STOPPED,
@@ -73,10 +70,21 @@ object BackendRuntimeBus {
 class ImageBackendService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var backendProcess: Process? = null
-    private var monitorJob: Job? = null
     private var currentModelId: String? = null
     private var currentEnableImg2Img: Boolean = false
+
+    @Volatile
+    private var coreLibraryLoaded: Boolean = false
+
+    private external fun nativeStartBackend(
+        modelType: String,
+        modelDir: String,
+        port: Int,
+        enableImg2Img: Boolean
+    ): String?
+
+    private external fun nativeStopBackend()
+    private external fun nativeIsBackendRunning(): Boolean
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -141,53 +149,30 @@ class ImageBackendService : Service() {
 
         serviceScope.launch {
             val result = runCatching {
-                val running = backendProcess
-                if (running != null &&
+                ensureCoreLibraryLoaded()
+
+                if (nativeIsBackendRunning() &&
                     currentModelId == modelId &&
                     currentEnableImg2Img == enableImg2Img &&
-                    isProcessAlive(running) &&
                     checkHealth(port)
                 ) {
-                    BackendRuntimeBus.appendLog("Reutilizando processo MNN ativo para $modelId")
+                    BackendRuntimeBus.appendLog("Reutilizando servidor nativo MNN ativo para $modelId")
                     return@runCatching
                 }
 
-                stopNativeBackend("Reiniciando processo MNN para $modelId")
+                stopNativeBackend("Reiniciando servidor nativo MNN para $modelId")
 
-                val nativeDir = applicationInfo.nativeLibraryDir
-                val executable = File(nativeDir, EXECUTABLE_NAME)
-                require(executable.isFile) {
-                    "Executável nativo $EXECUTABLE_NAME ausente em $nativeDir"
+                BackendRuntimeBus.appendLog(
+                    "JNI start: libstable_diffusion_core.so (type=sd15cpu, modelDir=$modelDir, port=$port, img2img=$enableImg2Img)"
+                )
+                val nativeError = nativeStartBackend("sd15cpu", modelDir, port, enableImg2Img)
+                if (!nativeError.isNullOrBlank()) {
+                    error(nativeError)
                 }
-                executable.setExecutable(true, false)
 
-                val command = buildList {
-                    add(executable.absolutePath)
-                    add("--type")
-                    add("sd15cpu")
-                    add("--model_dir")
-                    add(modelDir)
-                    add("--port")
-                    add(port.toString())
-                    if (!enableImg2Img) {
-                        add("--no_img2img")
-                    }
-                }
-                BackendRuntimeBus.appendLog("Exec: ${command.joinToString(" ")}")
-
-                val proc = ProcessBuilder(command)
-                    .directory(filesDir)
-                    .redirectErrorStream(true)
-                    .apply {
-                        environment()["LD_LIBRARY_PATH"] = nativeDir
-                    }
-                    .start()
-
-                backendProcess = proc
                 currentModelId = modelId
                 currentEnableImg2Img = enableImg2Img
-                startLogMonitor(proc, modelId)
-                waitForHealth(proc, port)
+                waitForHealth(port)
             }
 
             result.fold(
@@ -200,10 +185,10 @@ class ImageBackendService : Service() {
                     )
                 },
                 onFailure = { error ->
-                    val msg = error.message ?: "Falha ao iniciar processo MNN"
+                    val msg = error.message ?: "Falha ao iniciar servidor nativo MNN"
                     BackendRuntimeBus.update(BackendRuntimeState.ERROR, modelId, msg)
                     AppDiagnosticsCenter.reportError(
-                        title = "Falha ao iniciar processo nativo MNN ($modelId)",
+                        title = "Falha ao iniciar biblioteca nativa MNN ($modelId)",
                         whereHappened = "ImageBackendService.startNativeBackend / waitForHealth",
                         moment = "Inicialização do servidor loopback local 127.0.0.1:$port",
                         whatCaused = msg,
@@ -219,42 +204,27 @@ class ImageBackendService : Service() {
         }
     }
 
-    private fun startLogMonitor(process: Process, modelId: String) {
-        monitorJob?.cancel()
-        monitorJob = serviceScope.launch {
-            runCatching {
-                process.inputStream.bufferedReader().useLines { lines ->
-                    lines.forEach { line ->
-                        BackendRuntimeBus.appendLog("[$modelId] $line")
-                    }
-                }
-                val code = process.waitFor()
-                if (backendProcess === process) {
-                    val exitMsg = "Processo nativo encerrou inesperadamente (código $code)."
-                    BackendRuntimeBus.update(
-                        BackendRuntimeState.ERROR,
-                        modelId,
-                        exitMsg
-                    )
-                    AppDiagnosticsCenter.reportError(
-                        title = "Processo MNN encerrou inesperadamente",
-                        whereHappened = "ImageBackendService.startLogMonitor ($EXECUTABLE_NAME)",
-                        moment = "Execução em segundo plano do modelo '$modelId'",
-                        whatCaused = exitMsg,
-                        triggeringCall = "Processo nativo $EXECUTABLE_NAME saiu com exitCode=$code",
-                        recentLogs = BackendRuntimeBus.status.value.recentLogs
-                    )
-                }
-            }
+    @Synchronized
+    private fun ensureCoreLibraryLoaded() {
+        if (coreLibraryLoaded) return
+        try {
+            System.loadLibrary("stable_diffusion_core")
+            coreLibraryLoaded = true
+        } catch (error: UnsatisfiedLinkError) {
+            coreLibraryLoaded = false
+            throw IllegalStateException(
+                "Biblioteca nativa $CORE_LIBRARY_FILENAME não pôde ser carregada: ${error.message ?: "UnsatisfiedLinkError"}",
+                error
+            )
         }
     }
 
-    private suspend fun waitForHealth(process: Process, port: Int) {
+    private suspend fun waitForHealth(port: Int) {
         val deadline = SystemClock.elapsedRealtime() + 60_000L
         var delayMs = 150L
         while (SystemClock.elapsedRealtime() < deadline) {
-            if (!isProcessAlive(process)) {
-                error("Processo MNN encerrou durante carregamento dos pesos (verifique RAM/arquivos .mnn).")
+            if (!nativeIsBackendRunning()) {
+                error("Servidor nativo MNN encerrou durante carregamento dos pesos (verifique RAM/arquivos .mnn).")
             }
             if (checkHealth(port)) return
             delay(delayMs)
@@ -278,36 +248,14 @@ class ImageBackendService : Service() {
     }
 
     private fun stopNativeBackend(reason: String, keepErrorState: Boolean = false) {
-        monitorJob?.cancel()
-        monitorJob = null
-        val proc = backendProcess
-        backendProcess = null
         currentModelId = null
         currentEnableImg2Img = false
 
-        if (proc != null) {
-            runCatching {
-                proc.destroy()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    if (!proc.waitFor(3, TimeUnit.SECONDS)) {
-                        proc.destroyForcibly()
-                    }
-                } else {
-                    proc.waitFor()
-                }
-            }
+        if (coreLibraryLoaded) {
+            runCatching { nativeStopBackend() }
         }
         if (!keepErrorState) {
             BackendRuntimeBus.update(BackendRuntimeState.STOPPED, null, reason)
-        }
-    }
-
-    private fun isProcessAlive(process: Process): Boolean {
-        return try {
-            process.exitValue()
-            false
-        } catch (_: IllegalThreadStateException) {
-            true
         }
     }
 
@@ -374,7 +322,7 @@ class ImageBackendService : Service() {
 
     companion object {
         const val DEFAULT_PORT = 18081
-        private const val EXECUTABLE_NAME = "libstable_diffusion_core.so"
+        private const val CORE_LIBRARY_FILENAME = "libstable_diffusion_core.so"
         private const val ACTION_START = "com.nexaforge.studio.action.START_IMAGE_BACKEND"
         private const val ACTION_STOP = "com.nexaforge.studio.action.STOP_IMAGE_BACKEND"
         private const val EXTRA_MODEL_ID = "extra_model_id"

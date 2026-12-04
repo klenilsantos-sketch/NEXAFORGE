@@ -167,6 +167,7 @@ class NexaForgeApp : Application() {
     external fun nativeAbiInfo(): String
     external fun nativeParseWeightedPrompt(prompt: String): String
     external fun nativeComputeChamferDistance(maskPixels: IntArray, width: Int, height: Int): IntArray?
+    external fun nativeSdCoreAbiInfo(): String
 
     override fun onCreate() {
         super.onCreate()
@@ -177,15 +178,16 @@ class NexaForgeApp : Application() {
     }
 
     private fun loadNativeBridge() {
+        var jniLoaded = false
+        var abi = "desconhecida"
         try {
             System.loadLibrary("nexaforge_native")
-            val abi = nativeAbiInfo()
+            abi = nativeAbiInfo()
             PromptWeightEditor.nativePromptParser = { prompt -> nativeParseWeightedPrompt(prompt) }
             InpaintBlendUtils.nativeChamferDistanceProvider = { pixels, width, height ->
                 nativeComputeChamferDistance(pixels, width, height)
             }
-            isNativeLoaded = true
-            nativeStatusMessage = "Biblioteca nativa carregada ($abi)"
+            jniLoaded = true
         } catch (error: UnsatisfiedLinkError) {
             PromptWeightEditor.nativePromptParser = null
             InpaintBlendUtils.nativeChamferDistanceProvider = null
@@ -197,6 +199,25 @@ class NexaForgeApp : Application() {
                 moment = "Inicialização do aplicativo (Application.onCreate)",
                 whatCaused = "UnsatisfiedLinkError: ${error.message ?: "libnexaforge_native.so ausente para a ABI atual"}",
                 triggeringCall = "NexaForgeApp.onCreate() -> loadNativeBridge() -> System.loadLibrary(\"nexaforge_native\")",
+                throwable = error
+            )
+            return
+        }
+
+        try {
+            System.loadLibrary("stable_diffusion_core")
+            val sdCoreAbi = nativeSdCoreAbiInfo()
+            isNativeLoaded = jniLoaded
+            nativeStatusMessage = "Bibliotecas nativas carregadas ($abi • $sdCoreAbi)"
+        } catch (error: UnsatisfiedLinkError) {
+            isNativeLoaded = false
+            nativeStatusMessage = "Motor nativo libstable_diffusion_core.so ausente: ${error.message ?: "UnsatisfiedLinkError"}"
+            AppDiagnosticsCenter.reportError(
+                title = "Falha ao carregar biblioteca nativa Stable Diffusion",
+                whereHappened = "NexaForgeApp.loadNativeBridge (app/src/main/cpp/stable_diffusion_core.cpp)",
+                moment = "Inicialização do aplicativo (Application.onCreate)",
+                whatCaused = "UnsatisfiedLinkError: ${error.message ?: "libstable_diffusion_core.so ausente para a ABI atual"}",
+                triggeringCall = "NexaForgeApp.onCreate() -> loadNativeBridge() -> System.loadLibrary(\"stable_diffusion_core\")",
                 throwable = error
             )
         }

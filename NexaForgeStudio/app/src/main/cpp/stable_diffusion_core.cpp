@@ -33,8 +33,11 @@
 //                    .mnn 走 MNN 超分，其余扩展名走 QNN 超分（仅 QNN 构建）
 
 #include <android/log.h>
+#include <jni.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -44,6 +47,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "httplib.h"   // 单文件 HTTP/SSE 服务
@@ -139,24 +143,20 @@ void showHelp() {
          "  --help                 Show this help\n";
 }
 
-// 参数错误：打印错误 + 帮助后以 EXIT_FAILURE 退出（与参照一致）
+// Erro de parâmetros/inicialização: em biblioteca compartilhada Android nunca
+// chama std::exit() (que derrubaria o processo do app); lança std::runtime_error.
 [[noreturn]] void showHelpAndExit(std::string &&error) {
-  std::cerr << "ERROR: " << error << "\n";
-  showHelp();
-  std::exit(EXIT_FAILURE);
+  __android_log_print(ANDROID_LOG_ERROR, kTag, "%s", error.c_str());
+  throw std::runtime_error(std::move(error));
 }
 
 #ifndef MAGICWX_WITH_QNN
-// CPU-only 构建：请求 QNN 管线/能力时打印明确错误并以退出码 6 退出
+// CPU-only: solicitação de QNN falha de forma explícita sem encerrar o processo Android
 [[noreturn]] void exitQnnNotBuilt(const char *what) {
-  __android_log_print(ANDROID_LOG_ERROR, kTag,
-                      "%s 不可用：本构建未含 QNN 支持，需 QNN SDK 重编"
-                      "（CMake MAGICWX_WITH_QNN + QNN_SDK_ROOT）",
-                      what);
-  std::cerr << "ERROR: " << what
-            << " 不可用：本构建未含 QNN 支持，需 QNN SDK 重编"
-               "（CMake MAGICWX_WITH_QNN + QNN_SDK_ROOT）\n";
-  std::exit(6);
+  std::string msg = std::string(what) +
+                    " indisponível: compilação CPU-only (sem QNN SDK / MAGICWX_WITH_QNN)";
+  __android_log_print(ANDROID_LOG_ERROR, kTag, "%s", msg.c_str());
+  throw std::runtime_error(std::move(msg));
 }
 #endif
 
@@ -177,21 +177,15 @@ constexpr LongOption kLongOptions[] = {
     {"log_level", true},
 };
 
-// 命令行解析：行为与参照 pal::getOptLongOnly 流程逐项对齐——
-// 支持 "--opt value" 与 "--opt=value" 两种形式；未知选项报错退出
-//（替换 Phase 1 的静默忽略）；getopt_long 默认 permute 行为对非选项
-// 位置参数静默忽略，此处同样忽略。CPU-only 构建没有 QNN SDK 的
-// PAL/GetOpt.hpp，故手写等价解析，选项消费逻辑与参照完全一致。
+#ifdef NEXAFORGE_BUILD_CLI_MAIN
 ServerOptions processCommandLine(int argc, char **argv) {
   ServerOptions opts;
   std::string typeStr;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
-    // 非 -- 开头的位置参数：与 getopt_long permute 默认行为一致，忽略
     if (arg.rfind("--", 0) != 0) continue;
 
-    // 拆分 "--name[=value]"
     std::string name = arg.substr(2);
     std::string value;
     bool has_inline_value = false;
@@ -202,7 +196,6 @@ ServerOptions processCommandLine(int argc, char **argv) {
       has_inline_value = true;
     }
 
-    // 查选项表：未知选项 → 与参照 default 分支一致报错退出
     const LongOption *spec = nullptr;
     for (const auto &o : kLongOptions) {
       if (name == o.name) {
@@ -212,25 +205,16 @@ ServerOptions processCommandLine(int argc, char **argv) {
     }
     if (!spec) showHelpAndExit("Invalid argument passed.");
 
-    // 必需参数缺失 → getopt_long 同样走错误分支
     if (spec->needs_arg && !has_inline_value) {
       if (i + 1 >= argc) showHelpAndExit("Invalid argument passed.");
       value = argv[++i];
     }
 
-    // ---- 选项消费（逐项对照参照 switch）----
     if (name == "help") {
       showHelp();
-      std::exit(EXIT_SUCCESS);
+      return opts;
     } else if (name == "version") {
-#ifdef MAGICWX_WITH_QNN
-      // 与参照一致：打印 QNN SDK 构建号
-      std::cout << "QNN SDK " << qnn::tools::getBuildId() << "\n";
-#else
-      // CPU-only：无 QNN SDK，打印构建形态后正常退出
-      std::cout << "QNN SDK 未包含在本构建中（MagicWX CPU-only）\n";
-#endif
-      std::exit(EXIT_SUCCESS);
+      return opts;
     } else if (name == "type") {
       typeStr = value;
     } else if (name == "model_dir") {
@@ -262,26 +246,20 @@ ServerOptions processCommandLine(int argc, char **argv) {
       opts.anima_seq_dit = true;
     } else if (name == "log_level") {
 #ifdef MAGICWX_WITH_QNN
-      // 与参照一致：解析并设置 QNN 日志级别；非法级别 parseLogLevel 返回
-      // QNN_LOG_LEVEL_MAX，参照行为为静默跳过
       QnnLog_Level_t logLevel = qnn::tools::sample_app::parseLogLevel(value);
       if (logLevel != QNN_LOG_LEVEL_MAX) {
         if (!qnn::log::setLogLevel(logLevel))
           showHelpAndExit("Unable to set log level.");
       }
 #else
-      // CPU-only：无 QNN 日志器；与参照"非法级别静默忽略"语义一致，
-      // 此处对任意值仅告警不生效
       QNN_WARN("CPU-only 构建：--log_level %s 已忽略（无 QNN 日志器）",
                value.c_str());
 #endif
     }
   }
 
-  // 与参照一致：upscaler/convert 模式不需要 --type/--model_dir 校验
   if (opts.upscaler_mode || opts.convert_mode) return opts;
 
-  // --type 校验与映射（与参照逐项一致）
   if (typeStr == "sd15cpu")
     opts.type = ServerOptions::ModelType::kSd15Cpu;
   else if (typeStr == "sdxl")
@@ -296,6 +274,7 @@ ServerOptions processCommandLine(int argc, char **argv) {
   if (opts.model_dir.empty()) showHelpAndExit("Missing --model_dir");
   return opts;
 }
+#endif
 
 // --convert 模式：把模型目录内 model.safetensors（及旁边的 lora.N.safetensors）
 // 转换为 MNN 格式后退出（与参照 runConvertMode 逐项一致）
@@ -760,148 +739,274 @@ void registerTokenizeEndpoint(httplib::Server &svr, TextEncoder *text_encoder) {
   });
 }
 
-}  // namespace
+struct NativeServerRuntime {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::thread server_thread;
+  httplib::Server *active_server = nullptr;
+  std::atomic<bool> running{false};
+  bool start_finished = false;
+  bool start_ok = false;
+  std::string start_error;
+};
 
-// 进程入口：与参照 main 逐项对齐——
-// 初始化日志 → 解析参数 → convert 模式短路 → upscaler 轻量进程 / 完整管线 →
-// HTTP 服务 → 清理
-int main(int argc, char **argv) {
-#ifdef MAGICWX_WITH_QNN
-  // QNN 日志子系统初始化（CPU-only 构建使用 logcat 桩，无需初始化）
-  if (!qnn::log::initializeLogging()) {
-    std::cerr << "ERROR: Init logging failed!\n";
-    return EXIT_FAILURE;
+NativeServerRuntime g_native_runtime;
+
+void stopNativeBackendServer() {
+  std::thread thread_to_join;
+  {
+    std::lock_guard<std::mutex> lock(g_native_runtime.mu);
+    if (g_native_runtime.active_server != nullptr) {
+      g_native_runtime.active_server->stop();
+    }
+    thread_to_join = std::move(g_native_runtime.server_thread);
   }
-#endif
-  ServerOptions opts = processCommandLine(argc, argv);
+  if (thread_to_join.joinable()) {
+    thread_to_join.join();
+  }
+  std::lock_guard<std::mutex> lock(g_native_runtime.mu);
+  g_native_runtime.active_server = nullptr;
+  g_native_runtime.running.store(false);
+}
 
-  // convert 模式：转换完成即退出，不启动服务
-  if (opts.convert_mode) {
-    runConvertMode(opts);
-    return EXIT_SUCCESS;
+bool startNativeBackendServer(const std::string &model_type,
+                              const std::string &model_dir, int port,
+                              bool enable_img2img, std::string &error_out) {
+  stopNativeBackendServer();
+
+  if (model_dir.empty()) {
+    error_out = "Diretório do modelo (--model_dir) vazio.";
+    return false;
+  }
+  if (port <= 0 || port > 65535) {
+    error_out = "Porta HTTP inválida: " + std::to_string(port);
+    return false;
   }
 
-  std::unique_ptr<TextEncoder> text_encoder;
-  std::unique_ptr<Pipeline> pipeline;
-  MNN::Interpreter *safety_interpreter = nullptr;
-  MNN::Session *safety_session = nullptr;
-
-  if (opts.upscaler_mode) {
-    // 纯超分轻量进程：跳过扩散模型加载，只注册 /upscale
-    QNN_INFO("Upscaler mode - skipping MNN and QNN model initialization");
-#ifdef MAGICWX_WITH_QNN
-    // QNN 超分需要 --lib_dir；MNN-only 超分无需
-    if (!opts.lib_dir.empty() && !qnn_runtime::init(opts.lib_dir))
-      showHelpAndExit("Failed get QNN system func ptrs.");
-#else
-    if (!opts.lib_dir.empty())
-      QNN_WARN("CPU-only 构建：--lib_dir 已忽略（无 QNN），仅 .mnn 超分可用");
-#endif
+  ServerOptions opts;
+  if (model_type == "sd15cpu") {
+    opts.type = ServerOptions::ModelType::kSd15Cpu;
+  } else if (model_type == "sdxl") {
+    opts.type = ServerOptions::ModelType::kSdxl;
+  } else if (model_type == "sd15npu") {
+    opts.type = ServerOptions::ModelType::kSd15Npu;
+  } else if (model_type == "anima") {
+    opts.type = ServerOptions::ModelType::kAnima;
   } else {
-    // 文本编码器：按类型选择 CLIP/双 CLIP/Qwen 路径
-    text_encoder = std::make_unique<TextEncoder>(opts.isSdxl(), opts.isAnima());
+    error_out = "Tipo de modelo inválido: " + model_type;
+    return false;
+  }
+
+  opts.model_dir = model_dir;
+  opts.port = port;
+  opts.listen_address = "127.0.0.1";
+  opts.no_img2img = !enable_img2img;
+
+  {
+    std::lock_guard<std::mutex> lock(g_native_runtime.mu);
+    g_native_runtime.start_finished = false;
+    g_native_runtime.start_ok = false;
+    g_native_runtime.start_error.clear();
+  }
+
+  g_native_runtime.server_thread = std::thread([opts]() {
+    std::unique_ptr<TextEncoder> text_encoder;
+    std::unique_ptr<Pipeline> pipeline;
+    MNN::Interpreter *safety_interpreter = nullptr;
+    MNN::Session *safety_session = nullptr;
+    httplib::Server svr;
+
     try {
+      text_encoder =
+          std::make_unique<TextEncoder>(opts.isSdxl(), opts.isAnima());
       const std::filesystem::path mdir(opts.model_dir);
       text_encoder->loadTokenizer((mdir / "tokenizer.json").string());
-      // Anima 的 LLM 适配器由第二个 (T5) 分词器喂入
-      if (opts.isAnima())
+      if (opts.isAnima()) {
         text_encoder->loadT5Tokenizer((mdir / "tokenizer_t5.json").string());
-    } catch (const std::exception &e) {
-      std::cerr << "Failed load tokenizer: " << e.what() << std::endl;
-      return EXIT_FAILURE;
-    }
-
-    pipeline = createPipeline(opts, *text_encoder);
-    text_encoder->loadEmbeddingTables(opts.model_dir);
-
-    // Textual-inversion embeddings 位于模型目录上两级（审计项 F6，与参照同路径约定）
-    std::filesystem::path embeddingsPath =
-        std::filesystem::path(opts.model_dir).parent_path().parent_path() /
-        "embeddings";
-    if (std::filesystem::exists(embeddingsPath)) {
-      try {
-        text_encoder->loadTextualInversions(embeddingsPath.string());
-        QNN_INFO("Loaded %zu embeddings (SDXL=%d) from %s",
-                 text_encoder->embeddingCount(), opts.isSdxl() ? 1 : 0,
-                 embeddingsPath.string().c_str());
-      } catch (const std::exception &e) {
-        QNN_WARN("Failed to load embeddings: %s", e.what());
       }
-    } else {
-      QNN_INFO("Embeddings directory not found: %s",
-               embeddingsPath.string().c_str());
-    }
 
-    // safety checker：--safety_checker 指定 MNN NSFW 模型（审计项 F7）
-    if (!opts.safety_checker_path.empty()) {
-      safety_interpreter =
-          createMnnInterpreterMmap(opts.safety_checker_path.c_str());
-      if (!safety_interpreter)
-        showHelpAndExit("Failed load Safety MNN: " + opts.safety_checker_path);
-      MnnSessionOptions safety_opts;
-      safety_opts.num_threads = 1;
-      safety_session = createMnnSession(safety_interpreter, safety_opts);
-      if (!safety_session) {
-        QNN_ERROR("Failed create persistent MNN Safety session!");
-      } else {
-        QNN_INFO("Persistent MNN Safety session created.");
-        auto input =
-            safety_interpreter->getSessionInput(safety_session, nullptr);
-        safety_interpreter->resizeTensor(input, {1, 224, 224, 3});
-        safety_interpreter->resizeSession(safety_session);
-        safety_interpreter->releaseModel();
+      pipeline = createPipeline(opts, *text_encoder);
+      text_encoder->loadEmbeddingTables(opts.model_dir);
+
+      std::filesystem::path embeddingsPath =
+          std::filesystem::path(opts.model_dir).parent_path().parent_path() /
+          "embeddings";
+      if (std::filesystem::exists(embeddingsPath)) {
+        try {
+          text_encoder->loadTextualInversions(embeddingsPath.string());
+          QNN_INFO("Loaded %zu embeddings (SDXL=%d) from %s",
+                   text_encoder->embeddingCount(), opts.isSdxl() ? 1 : 0,
+                   embeddingsPath.string().c_str());
+        } catch (const std::exception &e) {
+          QNN_WARN("Failed to load embeddings: %s", e.what());
+        }
       }
-      pipeline->setSafetyChecker(safety_interpreter, safety_session,
-                                 opts.nsfw_threshold);
-    }
 
-    // QNN 类型：初始化 QNN 运行时（libQnnHtp.so / libQnnSystem.so）
-    if (!opts.isMnn()) {
+      if (!opts.safety_checker_path.empty()) {
+        safety_interpreter =
+            createMnnInterpreterMmap(opts.safety_checker_path.c_str());
+        if (!safety_interpreter) {
+          throw std::runtime_error("Failed load Safety MNN: " +
+                                   opts.safety_checker_path);
+        }
+        MnnSessionOptions safety_opts;
+        safety_opts.num_threads = 1;
+        safety_session = createMnnSession(safety_interpreter, safety_opts);
+        if (safety_session) {
+          auto input =
+              safety_interpreter->getSessionInput(safety_session, nullptr);
+          safety_interpreter->resizeTensor(input, {1, 224, 224, 3});
+          safety_interpreter->resizeSession(safety_session);
+          safety_interpreter->releaseModel();
+        }
+        pipeline->setSafetyChecker(safety_interpreter, safety_session,
+                                   opts.nsfw_threshold);
+      }
+
+      if (!opts.isMnn()) {
 #ifdef MAGICWX_WITH_QNN
-      if (opts.lib_dir.empty()) showHelpAndExit("Missing --lib_dir for QNN");
-      if (!qnn_runtime::init(opts.lib_dir))
-        showHelpAndExit("Failed get QNN system func ptrs.");
+        if (opts.lib_dir.empty())
+          throw std::runtime_error("Missing --lib_dir for QNN");
+        if (!qnn_runtime::init(opts.lib_dir))
+          throw std::runtime_error("Failed get QNN system func ptrs.");
 #else
-      exitQnnNotBuilt("--type sd15npu/sdxl/anima");  // 防御分支：createPipeline 已拦截
+        exitQnnNotBuilt("--type sd15npu/sdxl/anima");
 #endif
+      }
+
+      if (!pipeline->initialize()) {
+        throw std::runtime_error("Pipeline initialization failed.");
+      }
+
+      svr.set_default_headers({
+          {"Access-Control-Allow-Origin", "*"},
+          {"Access-Control-Allow-Methods", "GET, POST, OPTIONS"},
+          {"Access-Control-Allow-Headers", "Content-Type, Authorization"},
+          {"Access-Control-Max-Age", "86400"},
+      });
+      svr.Options(R"(.*)",
+                  [](const httplib::Request &, httplib::Response &res) {
+                    res.status = 204;
+                  });
+      svr.Get("/health",
+              [](const httplib::Request &, httplib::Response &res) {
+                res.status = 200;
+              });
+
+      if (pipeline) registerGenerateEndpoint(svr, pipeline.get());
+      registerUpscaleEndpoint(svr);
+      if (text_encoder) registerTokenizeEndpoint(svr, text_encoder.get());
+
+      if (!svr.bind_to_port(opts.listen_address.c_str(), opts.port)) {
+        throw std::runtime_error("Falha ao vincular servidor loopback em " +
+                                 opts.listen_address + ":" +
+                                 std::to_string(opts.port));
+      }
+
+      {
+        std::lock_guard<std::mutex> lock(g_native_runtime.mu);
+        g_native_runtime.active_server = &svr;
+        g_native_runtime.running.store(true);
+        g_native_runtime.start_ok = true;
+        g_native_runtime.start_finished = true;
+      }
+      g_native_runtime.cv.notify_all();
+
+      __android_log_print(ANDROID_LOG_INFO, kTag,
+                          "Servidor nativo SD 1.5 CPU escutando em %s:%d",
+                          opts.listen_address.c_str(), opts.port);
+      svr.listen_after_bind();
+    } catch (const std::exception &e) {
+      __android_log_print(ANDROID_LOG_ERROR, kTag,
+                          "Falha no servidor nativo: %s", e.what());
+      std::lock_guard<std::mutex> lock(g_native_runtime.mu);
+      g_native_runtime.active_server = nullptr;
+      g_native_runtime.running.store(false);
+      g_native_runtime.start_ok = false;
+      g_native_runtime.start_error = e.what();
+      g_native_runtime.start_finished = true;
+      g_native_runtime.cv.notify_all();
     }
 
-    if (!pipeline->initialize()) {
-      std::cerr << "ERROR: Pipeline initialization failed!\n";
-      return EXIT_FAILURE;
+    {
+      std::lock_guard<std::mutex> lock(g_native_runtime.mu);
+      g_native_runtime.active_server = nullptr;
+      g_native_runtime.running.store(false);
+    }
+    pipeline.reset();
+    if (safety_session && safety_interpreter) {
+      safety_interpreter->releaseSession(safety_session);
+    }
+    delete safety_interpreter;
+  });
+
+  bool ok = false;
+  {
+    std::unique_lock<std::mutex> lock(g_native_runtime.mu);
+    g_native_runtime.cv.wait(
+        lock, []() { return g_native_runtime.start_finished; });
+    ok = g_native_runtime.start_ok;
+    if (!ok) {
+      error_out = g_native_runtime.start_error;
     }
   }
+  if (!ok) {
+    if (g_native_runtime.server_thread.joinable()) {
+      g_native_runtime.server_thread.join();
+    }
+    return false;
+  }
+  return true;
+}
 
-  // --- HTTP 服务（与参照一致的默认头/CORS/端点注册）---
-  httplib::Server svr;
-  svr.set_default_headers({
-      {"Access-Control-Allow-Origin", "*"},
-      {"Access-Control-Allow-Methods", "GET, POST, OPTIONS"},
-      {"Access-Control-Allow-Headers", "Content-Type, Authorization"},
-      {"Access-Control-Max-Age", "86400"},
-  });
-  svr.Options(R"(.*)", [](const httplib::Request &, httplib::Response &res) {
-    res.status = 204;
-  });
-  svr.Get("/health", [](const httplib::Request &, httplib::Response &res) {
-    res.status = 200;
-  });
+std::string jstringToStdString(JNIEnv *env, jstring jstr) {
+  if (jstr == nullptr) return "";
+  const char *raw = env->GetStringUTFChars(jstr, nullptr);
+  std::string out(raw ? raw : "");
+  if (raw != nullptr) {
+    env->ReleaseStringUTFChars(jstr, raw);
+  }
+  return out;
+}
 
-  // upscaler 轻量进程只注册 /upscale；完整进程三者齐备
-  if (pipeline) registerGenerateEndpoint(svr, pipeline.get());
-  registerUpscaleEndpoint(svr);
-  if (text_encoder) registerTokenizeEndpoint(svr, text_encoder.get());
+}  // namespace
 
-  std::cout << "Server listening on " << opts.listen_address << ":" << opts.port
-            << std::endl;
-  __android_log_print(ANDROID_LOG_INFO, kTag, "图片后端已启动 %s:%d",
-                      opts.listen_address.c_str(), opts.port);
-  svr.listen(opts.listen_address.c_str(), opts.port);
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_nexaforge_studio_NexaForgeApp_nativeSdCoreAbiInfo(
+    JNIEnv *env, jobject /* this */) {
+#if defined(__aarch64__)
+  const char *info = "arm64-v8a/libstable_diffusion_core.so (MNN SD 1.5 CPU)";
+#else
+  const char *info = "unsupported-abi";
+#endif
+  return env->NewStringUTF(info);
+}
 
-  // --- 清理（与参照一致）---
-  pipeline.reset();
-  if (safety_session) safety_interpreter->releaseSession(safety_session);
-  delete safety_interpreter;
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_nexaforge_studio_service_ImageBackendService_nativeStartBackend(
+    JNIEnv *env, jobject /* this */, jstring model_type_jstr,
+    jstring model_dir_jstr, jint port, jboolean enable_img2img) {
+  std::string model_type = jstringToStdString(env, model_type_jstr);
+  std::string model_dir = jstringToStdString(env, model_dir_jstr);
+  std::string error_out;
+  if (startNativeBackendServer(model_type, model_dir, static_cast<int>(port),
+                               enable_img2img == JNI_TRUE, error_out)) {
+    return nullptr;
+  }
+  if (error_out.empty()) {
+    error_out = "Falha desconhecida ao iniciar motor nativo SD 1.5 CPU.";
+  }
+  return env->NewStringUTF(error_out.c_str());
+}
 
-  return EXIT_SUCCESS;
+extern "C" JNIEXPORT void JNICALL
+Java_com_nexaforge_studio_service_ImageBackendService_nativeStopBackend(
+    JNIEnv * /* env */, jobject /* this */) {
+  stopNativeBackendServer();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nexaforge_studio_service_ImageBackendService_nativeIsBackendRunning(
+    JNIEnv * /* env */, jobject /* this */) {
+  return g_native_runtime.running.load() ? JNI_TRUE : JNI_FALSE;
 }

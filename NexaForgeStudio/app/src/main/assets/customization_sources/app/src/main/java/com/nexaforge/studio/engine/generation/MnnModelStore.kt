@@ -53,8 +53,16 @@ class MnnModelStore(
     }
 
     fun isNativeExecutablePresent(): Boolean {
-        val nativeDir = context.applicationInfo?.nativeLibraryDir ?: return false
-        return File(nativeDir, "libstable_diffusion_core.so").isFile
+        val nativeDir = context.applicationInfo?.nativeLibraryDir
+        if (!nativeDir.isNullOrBlank() && File(nativeDir, "libstable_diffusion_core.so").isFile) {
+            return true
+        }
+        return try {
+            System.loadLibrary("stable_diffusion_core")
+            true
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
     }
 
     fun isTokenizerAssetPresent(): Boolean {

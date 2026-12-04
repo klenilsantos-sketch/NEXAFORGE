@@ -26,15 +26,10 @@ android {
         externalNativeBuild {
             cmake {
                 cppFlags += listOf("-std=c++17", "-fexceptions", "-frtti")
-                if (System.getenv("CI") == "true") {
-                    arguments += listOf("-DNEXAFORGE_REQUIRE_SD_CORE=ON")
-                }
+                arguments += listOf("-DNEXAFORGE_REQUIRE_SD_CORE=ON")
             }
         }
     }
-
-    val sdCoreDebugJniDir = layout.buildDirectory.dir("generated/sdCoreJniLibs/debug")
-    val sdCoreReleaseJniDir = layout.buildDirectory.dir("generated/sdCoreJniLibs/release")
 
     val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
         ?: System.getenv("NEXAFORGE_KEYSTORE_PATH")
@@ -63,13 +58,6 @@ android {
             versionNameSuffix = "-debug"
             signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = false
-            externalNativeBuild {
-                cmake {
-                    arguments += listOf(
-                        "-DNEXAFORGE_SD_CORE_OUTPUT_DIR=${sdCoreDebugJniDir.get().asFile.absolutePath}"
-                    )
-                }
-            }
         }
         release {
             // Usa keystore de produção quando configurado via GitHub Secrets;
@@ -84,13 +72,6 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            externalNativeBuild {
-                cmake {
-                    arguments += listOf(
-                        "-DNEXAFORGE_SD_CORE_OUTPUT_DIR=${sdCoreReleaseJniDir.get().asFile.absolutePath}"
-                    )
-                }
-            }
         }
     }
 
@@ -119,19 +100,10 @@ android {
         noCompress += listOf("mnn", "weight", "mtok", "json", "bin", "tflite", "onnx")
     }
 
-    sourceSets {
-        getByName("debug") {
-            jniLibs.srcDir(sdCoreDebugJniDir)
-        }
-        getByName("release") {
-            jniLibs.srcDir(sdCoreReleaseJniDir)
-        }
-    }
-
     packaging {
         jniLibs {
-            // Executável nativo libstable_diffusion_core.so é invocado via ProcessBuilder;
-            // precisa ser extraído em nativeLibraryDir na instalação do APK.
+            // Extrai libMNN.so, libnexaforge_native.so e libstable_diffusion_core.so
+            // em nativeLibraryDir na instalação do APK para carregamento e inspeção.
             useLegacyPackaging = true
         }
         resources {
@@ -332,12 +304,4 @@ val syncCustomizationSourcesAsset by tasks.registering {
 
 tasks.named("preBuild").configure {
     dependsOn(syncCustomizationSourcesAsset)
-}
-
-tasks.matching { it.name == "mergeDebugJniLibFolders" }.configureEach {
-    dependsOn("externalNativeBuildDebug")
-}
-
-tasks.matching { it.name == "mergeReleaseJniLibFolders" }.configureEach {
-    dependsOn("externalNativeBuildRelease")
 }

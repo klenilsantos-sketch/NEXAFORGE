@@ -103,6 +103,15 @@ jobs:
           unzip -l "$APK_FILE" | grep -q "lib/arm64-v8a/libMNN.so"
           unzip -l "$APK_FILE" | grep -q "lib/arm64-v8a/libnexaforge_native.so"
           unzip -l "$APK_FILE" | grep -q "lib/arm64-v8a/libstable_diffusion_core.so"
+          unzip -l "$APK_FILE" | grep -q "assets/mnn_sd15_tokenizer/tokenizer.json"
+          unzip -l "$APK_FILE" | grep -q "assets/mnn_sd15_tokenizer/tokenizer.mtok"
+          TMP_SO_DIR=$(mktemp -d)
+          unzip -j -o "$APK_FILE" "lib/arm64-v8a/libstable_diffusion_core.so" -d "$TMP_SO_DIR"
+          readelf -h "$TMP_SO_DIR/libstable_diffusion_core.so" | grep -q "AArch64"
+          readelf -h "$TMP_SO_DIR/libstable_diffusion_core.so" | grep -q "DYN (Shared object file)"
+          readelf -d "$TMP_SO_DIR/libstable_diffusion_core.so" | grep -q "libstable_diffusion_core.so"
+          readelf --dyn-syms -W "$TMP_SO_DIR/libstable_diffusion_core.so" | grep -q "Java_com_nexaforge_studio_service_ImageBackendService_nativeStartBackend"
+          rm -rf "$TMP_SO_DIR"
 
       - name: Disponibilizar APK nos Artifacts
         uses: actions/upload-artifact@v7

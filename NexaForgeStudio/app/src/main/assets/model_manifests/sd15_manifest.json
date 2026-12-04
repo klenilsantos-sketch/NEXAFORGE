@@ -1,0 +1,87 @@
+{
+  "manifestVersion": 2,
+  "stage": "etapa8_img2img_inpaint_catalog",
+  "runtimeBinary": {
+    "executable": "libstable_diffusion_core.so",
+    "sharedLibrary": "libMNN.so",
+    "abi": "arm64-v8a",
+    "bundledInApk": true,
+    "originRepo": "imported/MagicWX & imported/local-dream",
+    "license": "CC BY-NC 4.0 / PolyForm Noncommercial 1.0.0"
+  },
+  "tokenizerAsset": {
+    "assetPath": "mnn_sd15_tokenizer/tokenizer.mtok",
+    "bundledInApk": true
+  },
+  "externalModelRequirements": {
+    "targetInstallDir": "files/models/sd15/<modelId>/",
+    "requiredFiles": [
+      "unet.mnn",
+      "clip.mnn (ou clip_skip_1.mnn)",
+      "vae_decoder.mnn",
+      "tokenizer.mtok (copiado do asset na preparação)"
+    ],
+    "optionalImg2ImgFiles": [
+      "vae_encoder.mnn (obrigatório para img2img e inpaint)"
+    ],
+    "bundledWeightsIncluded": false,
+    "notes": "Pesos completos SD 1.5 MNN (~1.2 GB) NÃO são embutidos no APK nem estão nos repositórios GitHub. Devem ser baixados gratuitamente via MnnModelDownloader.kt usando Hugging Face (xororz/sd-mnn) com fallback hf-mirror.com."
+  },
+  "catalog": [
+    {
+      "id": "anythingv5cpu",
+      "name": "Anything V5.0 (SD 1.5 CPU MNN)",
+      "version": "v5.0-mnn-cpu",
+      "format": ".zip -> .mnn",
+      "approximateSizeMb": 1229,
+      "license": "CreativeML Open RAIL-M",
+      "primaryUrl": "https://huggingface.co/xororz/sd-mnn/resolve/main/AnythingV5.zip",
+      "mirrorUrl": "https://hf-mirror.com/xororz/sd-mnn/resolve/main/AnythingV5.zip",
+      "targetInstallDir": "files/models/sd15/anythingv5cpu/"
+    },
+    {
+      "id": "absoluterealitycpu",
+      "name": "Absolute Reality v1.8.1 (CPU MNN)",
+      "version": "v1.8.1-mnn-cpu",
+      "format": ".zip -> .mnn",
+      "approximateSizeMb": 1229,
+      "license": "CreativeML Open RAIL-M",
+      "primaryUrl": "https://huggingface.co/xororz/sd-mnn/resolve/main/AbsoluteReality.zip",
+      "mirrorUrl": "https://hf-mirror.com/xororz/sd-mnn/resolve/main/AbsoluteReality.zip",
+      "targetInstallDir": "files/models/sd15/absoluterealitycpu/"
+    },
+    {
+      "id": "chilloutmixcpu",
+      "name": "ChilloutMix (Retratos CPU MNN)",
+      "version": "v1-mnn-cpu",
+      "format": ".zip -> .mnn",
+      "approximateSizeMb": 1229,
+      "license": "CreativeML Open RAIL-M",
+      "primaryUrl": "https://huggingface.co/xororz/sd-mnn/resolve/main/ChilloutMix.zip",
+      "mirrorUrl": "https://hf-mirror.com/xororz/sd-mnn/resolve/main/ChilloutMix.zip",
+      "targetInstallDir": "files/models/sd15/chilloutmixcpu/"
+    },
+    {
+      "id": "qteamixcpu",
+      "name": "QteaMix (CPU MNN)",
+      "version": "v1-mnn-cpu",
+      "format": ".zip -> .mnn",
+      "approximateSizeMb": 1229,
+      "license": "CreativeML Open RAIL-M",
+      "primaryUrl": "https://huggingface.co/xororz/sd-mnn/resolve/main/QteaMix.zip",
+      "mirrorUrl": "https://hf-mirror.com/xororz/sd-mnn/resolve/main/QteaMix.zip",
+      "targetInstallDir": "files/models/sd15/qteamixcpu/"
+    },
+    {
+      "id": "cuteyukimixcpu",
+      "name": "CuteYukiMix (CPU MNN)",
+      "version": "v1-mnn-cpu",
+      "format": ".zip -> .mnn",
+      "approximateSizeMb": 1229,
+      "license": "CreativeML Open RAIL-M",
+      "primaryUrl": "https://huggingface.co/xororz/sd-mnn/resolve/main/CuteYukiMix.zip",
+      "mirrorUrl": "https://hf-mirror.com/xororz/sd-mnn/resolve/main/CuteYukiMix.zip",
+      "targetInstallDir": "files/models/sd15/cuteyukimixcpu/"
+    }
+  ]
+}

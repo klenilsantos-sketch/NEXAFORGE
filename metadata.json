@@ -1,0 +1,6 @@
+{
+  "name": "NexaForge Studio — Prévia de Layout",
+  "description": "Prévia visual interativa do layout Android (Jetpack Compose) do NexaForge Studio conforme os manuais de arquitetura e implementação.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

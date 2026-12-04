@@ -1,0 +1,25 @@
+# Android / Gradle
+*.iml
+.gradle/
+/local.properties
+/.idea/
+.DS_Store
+/build/
+/app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Model weights & user media (never commit weights or personal photos)
+*.safetensors
+*.ckpt
+*.mnn
+*.tflite
+*.onnx
+*.bin
+*.pt
+*.pth
+
+# Signing keys
+*.jks
+*.keystore

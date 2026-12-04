@@ -1,0 +1,56 @@
+{
+  "manifestVersion": 1,
+  "stage": "etapa5_ia1",
+  "bundledRuntimes": [
+    {
+      "modelId": "mlkit-segmentation-selfie",
+      "task": "segmentation_person_background",
+      "runtime": "mlkit_bundled_tflite",
+      "bundledInApk": true,
+      "abi": "arm64-v8a",
+      "license": "Google APIs Terms / Apache-2.0 wrapper"
+    },
+    {
+      "modelId": "mlkit-pose-detection",
+      "task": "pose_33_landmarks_occlusion",
+      "runtime": "mlkit_bundled_tflite",
+      "bundledInApk": true,
+      "abi": "arm64-v8a",
+      "license": "Google APIs Terms / Apache-2.0 wrapper"
+    },
+    {
+      "modelId": "mlkit-face-detection",
+      "task": "face_detection_contours",
+      "runtime": "mlkit_bundled_tflite",
+      "bundledInApk": true,
+      "abi": "arm64-v8a",
+      "license": "Google APIs Terms / Apache-2.0 wrapper"
+    }
+  ],
+  "optionalExternalModels": [
+    {
+      "modelId": "selfie_multiclass_256x256.tflite",
+      "task": "hair_clothing_body_multiclass",
+      "runtime": "tflite",
+      "bundledInApk": false,
+      "installed": false,
+      "license": "Apache-2.0"
+    },
+    {
+      "modelId": "hair_segmenter.tflite",
+      "task": "hair_segmentation",
+      "runtime": "tflite",
+      "bundledInApk": false,
+      "installed": false,
+      "license": "Apache-2.0"
+    },
+    {
+      "modelId": "u2net_human_seg.onnx",
+      "task": "refinement_matting_ia2",
+      "runtime": "onnx",
+      "bundledInApk": false,
+      "installed": false,
+      "license": "Apache-2.0"
+    }
+  ]
+}

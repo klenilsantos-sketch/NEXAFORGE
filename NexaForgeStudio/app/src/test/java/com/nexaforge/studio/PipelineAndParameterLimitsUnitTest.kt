@@ -1,0 +1,196 @@
+package com.nexaforge.studio
+
+import com.nexaforge.studio.domain.model.BackendParameterLimits
+import com.nexaforge.studio.domain.model.BackendRuntimeState
+import com.nexaforge.studio.domain.model.EngineCapabilities
+import com.nexaforge.studio.domain.model.GenerationMode
+import com.nexaforge.studio.domain.model.GenerationProgress
+import com.nexaforge.studio.domain.model.GenerationRequest
+import com.nexaforge.studio.domain.model.GenerationResult
+import com.nexaforge.studio.domain.model.LoadResult
+import com.nexaforge.studio.domain.model.LocalDreamWireProtocol
+import com.nexaforge.studio.domain.model.SelectionPackage
+import com.nexaforge.studio.domain.usecase.GenerateImageUseCase
+import com.nexaforge.studio.domain.usecase.RunSelectionUseCase
+import com.nexaforge.studio.engine.generation.ImageGenerationEngine
+import com.nexaforge.studio.engine.orchestration.AiPipelineCoordinator
+import com.nexaforge.studio.engine.orchestration.EngineResourceManager
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PipelineAndParameterLimitsUnitTest {
+
+    private class FakeGenerationEngine(
+        private val supportsImg2Img: Boolean = true
+    ) : ImageGenerationEngine {
+        override val backendState: StateFlow<BackendRuntimeState> =
+            MutableStateFlow(BackendRuntimeState.READY)
+
+        var generateCalled = false
+
+        override suspend fun inspectCapabilities(): EngineCapabilities {
+            return EngineCapabilities(
+                backendName = "Fake MNN SD 1.5 CPU",
+                supportedModes = if (supportsImg2Img) {
+                    listOf(GenerationMode.TXT2IMG, GenerationMode.IMG2IMG, GenerationMode.INPAINT)
+                } else {
+                    listOf(GenerationMode.TXT2IMG)
+                },
+                supportedSchedulers = LocalDreamWireProtocol.SUPPORTED_SCHEDULERS,
+                maxWidth = 512,
+                maxHeight = 512,
+                cpuOnly = true,
+                nativeExecutablePresent = true,
+                tokenizerAssetPresent = true,
+                installedModelIds = listOf("sd15-cpu-default"),
+                missingRequirements = emptyList(),
+                supportsImg2Img = supportsImg2Img
+            )
+        }
+
+        override suspend fun loadModel(modelId: String): LoadResult =
+            LoadResult(true, modelId, BackendRuntimeState.READY, "OK")
+
+        override suspend fun unloadModel() = Unit
+
+        override suspend fun generate(
+            request: GenerationRequest,
+            onProgress: (GenerationProgress) -> Unit
+        ): GenerationResult {
+            generateCalled = true
+            onProgress(GenerationProgress(1, request.steps, 1.0f, "Concluído"))
+            return GenerationResult(
+                success = true,
+                outputImagePath = "/tmp/fake_output.png",
+                durationMillis = 1234L,
+                usedSeed = request.seed
+            )
+        }
+
+        override fun cancelActiveGeneration() = Unit
+    }
+
+    @Test
+    fun backendParameterLimits_rejectsUnsupportedCombinationsAndValidatesDefaultProfiles() {
+        val txtOnlyCaps = EngineCapabilities(
+            backendName = "MNN CPU",
+            supportedModes = listOf(GenerationMode.TXT2IMG),
+            supportedSchedulers = listOf("dpm", "euler"),
+            maxWidth = 512,
+            maxHeight = 512,
+            cpuOnly = true,
+            nativeExecutablePresent = true,
+            tokenizerAssetPresent = true,
+            installedModelIds = listOf("sd15-cpu-default"),
+            missingRequirements = emptyList(),
+            supportsImg2Img = false
+        )
+        val limits = BackendParameterLimits.fromCapabilities(txtOnlyCaps)
+
+        BackendParameterLimits.DEFAULT_PROFILES.forEach { preset ->
+            val req = GenerationRequest(
+                promptPositive = "landscape study",
+                width = preset.width,
+                height = preset.height,
+                steps = preset.steps,
+                cfg = preset.cfg,
+                scheduler = if (preset.scheduler in limits.supportedSchedulers) preset.scheduler else "dpm"
+            )
+            assertNull("Perfil ${preset.id} deve respeitar limites CPU", limits.validateAgainstBackend(req))
+        }
+
+        val badScheduler = GenerationRequest(promptPositive = "test", scheduler = "unsupported_sampler")
+        assertTrue(limits.validateAgainstBackend(badScheduler)?.contains("Scheduler") == true)
+
+        val badMode = GenerationRequest(
+            mode = GenerationMode.IMG2IMG,
+            promptPositive = "test",
+            inputImageBase64 = "QUJD"
+        )
+        assertTrue(limits.validateAgainstBackend(badMode)?.contains("Modo") == true)
+
+        val badSteps = GenerationRequest(promptPositive = "test", steps = 40)
+        assertTrue(limits.validateAgainstBackend(badSteps)?.contains("Steps") == true)
+
+        val badSize = GenerationRequest(promptPositive = "test", width = 640, height = 640)
+        assertNotNull(limits.validateAgainstBackend(badSize))
+    }
+
+    @Test
+    fun generateImageUseCase_enforcesSelectionApprovalGateAndUnloadsPriorHeavyEngine() = runTest {
+        val resourceManager = EngineResourceManager()
+        val coordinator = AiPipelineCoordinator(resourceManager)
+        val fakeEngine = FakeGenerationEngine(supportsImg2Img = true)
+        val useCase = GenerateImageUseCase(coordinator, fakeEngine)
+
+        var ia1Unloaded = false
+        resourceManager.withHeavyEngine(
+            engineId = RunSelectionUseCase.ENGINE_ID,
+            onUnload = { ia1Unloaded = true }
+        ) {
+            "ia1_active"
+        }
+
+        val unapprovedSelection = SelectionPackage(
+            projectId = "p1",
+            originalImagePath = "/tmp/orig.png",
+            imageWidth = 256,
+            imageHeight = 256,
+            exifOrientationCorrected = true,
+            masks = emptyList(),
+            landmarks = emptyList(),
+            confidenceByRegion = emptyMap(),
+            unrecognizedRegions = emptyList(),
+            manualEdits = emptyList(),
+            version = 1,
+            approved = false,
+            engineSummary = "IA 1"
+        )
+
+        var blockedUnapproved = false
+        try {
+            useCase.execute(
+                GenerationRequest(
+                    mode = GenerationMode.INPAINT,
+                    promptPositive = "portrait",
+                    inputImageBase64 = "QUJD",
+                    maskBase64 = "WFla",
+                    selection = unapprovedSelection,
+                    width = 256,
+                    height = 256,
+                    steps = 8
+                )
+            )
+        } catch (_: IllegalArgumentException) {
+            blockedUnapproved = true
+        }
+        assertTrue("Geração deve ser bloqueada se seleção não foi aprovada", blockedUnapproved)
+        assertFalse("Motor de geração não pode rodar antes da aprovação", fakeEngine.generateCalled)
+
+        // Com seleção aprovada e parâmetros válidos: descarrega IA 1 e executa geração
+        val approvedSelection = unapprovedSelection.copy(approved = true)
+        val res = useCase.execute(
+            GenerationRequest(
+                mode = GenerationMode.INPAINT,
+                promptPositive = "portrait",
+                inputImageBase64 = "QUJD",
+                maskBase64 = "WFla",
+                selection = approvedSelection,
+                width = 256,
+                height = 256,
+                steps = 8
+            )
+        )
+        assertTrue(res.success)
+        assertTrue("Engine anterior IA 1 deve ser descarregada antes de gerar", ia1Unloaded)
+        assertTrue(fakeEngine.generateCalled)
+        assertEquals(1234L, res.durationMillis)
+    }
+}

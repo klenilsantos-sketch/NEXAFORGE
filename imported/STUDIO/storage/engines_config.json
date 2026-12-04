@@ -1,0 +1,139 @@
+{
+  "versao": "2.0.0",
+  "perfil_cpu_android": {
+    "perfil_ativo": "equilibrado_cpu",
+    "max_lado_trabalho_px": 1280,
+    "tamanho_bloco_px": 192,
+    "num_threads_cpu": 4,
+    "modo_interpolacao": "bilinear",
+    "liberar_buffers_intermediarios": true
+  },
+  "motores": {
+    "segmentacao": {
+      "id": "segmentacao",
+      "nome": "Motor de Segmentação e Análise Regional",
+      "finalidade": "Detectar pele (YCbCr), sulcos/rugas, brilho capilar e auditar se há informação real antes de reconstruir detalhes.",
+      "estado": "ativo",
+      "habilitado": true,
+      "tecnologia": "Matemática / Visão Computacional CPU (YCbCr + Gradiente Direcional)",
+      "biblioteca_modelo": "Python / NumPy (sem modelo neural externo)",
+      "compatibilidade_android": "100% compatível em CPU ARM64/ARMv7",
+      "arquivo_codigo": "engine/segmentation.py",
+      "parametros": {
+        "limiar_contraste_detalhe": 3.5,
+        "lado_minimo_detalhe_px": 6
+      }
+    },
+    "rejuvenescimento_facial": {
+      "id": "rejuvenescimento_facial",
+      "nome": "Motor de Rejuvenescimento Facial",
+      "finalidade": "Modelar testa/glabela, região periorbital/olheiras, sulco nasolabial, zigomático, mandíbula e pescoço em 3 escalas e IDW pelos 478 marcos preservando poros e identidade.",
+      "estado": "ativo",
+      "habilitado": true,
+      "tecnologia": "Decomposição Fotométrica em 3 Escalas + Campo Contínuo IDW por 478 Marcos",
+      "biblioteca_modelo": "Python / NumPy / Pillow",
+      "compatibilidade_android": "100% compatível em CPU Android (~25-180 ms)",
+      "arquivo_codigo": "engine/facial_rejuvenation.py",
+      "parametros": {
+        "reducao_rugas": 0.65,
+        "preservacao_poros": 0.8,
+        "correcao_manchas": 0.48,
+        "ajuste_contorno": 0.28,
+        "preservacao_expressao": 0.88,
+        "firmeza_mandibula": 0.55,
+        "volume_zigomatico": 0.16,
+        "suavizacao_olheiras": 0.52,
+        "firmeza_pescoco": 0.48
+      }
+    },
+    "reconstrucao_pele": {
+      "id": "reconstrucao_pele",
+      "nome": "Motor de Reconstrução e Tratamento de Pele",
+      "finalidade": "Uniformizar tonalidades em macro-escala Lab/YCbCr (rosto↔pescoço↔corpo) mantendo poros, atenuar manchas, reparar pontos locais e suavizar transições.",
+      "estado": "ativo",
+      "habilitado": true,
+      "tecnologia": "Harmonização Macro Lab/YCbCr + Filtro Bilateral Preservador de Poros + Inpainting por Anel",
+      "biblioteca_modelo": "Python / NumPy / OpenCV",
+      "compatibilidade_android": "100% compatível em CPU Android",
+      "arquivo_codigo": "engine/skin_reconstruction.py",
+      "parametros": {
+        "uniformizacao_tom": 0.55,
+        "suavizacao_bilateral": 0.45,
+        "reducao_manchas": 0.52,
+        "preservacao_textura": 0.82,
+        "equalizacao_iluminacao": 0.38,
+        "harmonizacao_macro_tom": 0.45
+      }
+    },
+    "cabelo": {
+      "id": "cabelo",
+      "nome": "Motor de Cabelo",
+      "finalidade": "Ajustar volume, contorno, tonalidade/fios brancos ou prateamento progressivo preservando brilho especular e nitidez direcional por tensor de estrutura.",
+      "estado": "ativo",
+      "habilitado": true,
+      "tecnologia": "Tensor de Estrutura (Orientação de Fios) + Remapeamento Capilar + Crominância Especular",
+      "biblioteca_modelo": "Python / NumPy / OpenCV",
+      "compatibilidade_android": "100% compatível em CPU Android",
+      "arquivo_codigo": "engine/hair_engine.py",
+      "parametros": {
+        "ajuste_volume": 0.06,
+        "intensidade_cor": 0.35,
+        "reducao_fios_brancos": 0.5,
+        "definicao_fios": 0.45,
+        "correcao_contorno": 0.35
+      }
+    },
+    "proporcoes_corporais": {
+      "id": "proporcoes_corporais",
+      "nome": "Motor de Proporções Corporais",
+      "finalidade": "Ajustar tronco, ombros, braços, antebraços, mãos, pelve, quadris, coxas, joelhos, pernas e pés no eixo real de cada osso respeitando postura, roupas e fundo.",
+      "estado": "ativo",
+      "habilitado": true,
+      "tecnologia": "Referencial Ósseo Local (Junta A -> Junta B) + Isolamento de Fundo/Roupas + Curva Hermite",
+      "biblioteca_modelo": "Python / NumPy / OpenCV (cv2.remap)",
+      "compatibilidade_android": "100% compatível em CPU Android",
+      "arquivo_codigo": "engine/body_proportions.py",
+      "parametros": {
+        "ajuste_tronco": 1.0,
+        "ajuste_ombros": 1.0,
+        "ajuste_membros": 1.0,
+        "ajuste_quadris": 1.0,
+        "proteger_fundo": 0.85,
+        "proteger_roupas": 0.35,
+        "preservacao_continuidade_juntas": 0.78
+      }
+    },
+    "reconstrucao_detalhes": {
+      "id": "reconstrucao_detalhes",
+      "nome": "Motor de Reconstrução de Detalhes",
+      "finalidade": "Reforçar definição multiescala (micro-bordas 3x3 + contraste médio 5x5) de olhos, sobrancelhas, nariz, lábios, orelhas, mãos e pés apenas quando houver informação real nos pixels.",
+      "estado": "ativo",
+      "habilitado": true,
+      "tecnologia": "Realce Multiescala + Coring Anti-Ruído com Auditoria Anti-Alucinação",
+      "biblioteca_modelo": "Python / NumPy / scikit-image",
+      "compatibilidade_android": "100% compatível em CPU Android",
+      "arquivo_codigo": "engine/detail_reconstruction.py",
+      "parametros": {
+        "nitidez_olhos_labios": 0.45,
+        "contraste_microdetalhes": 0.35,
+        "suavizacao_transicoes": 0.42,
+        "lado_minimo_px": 6,
+        "contraste_minimo_std": 3.5
+      }
+    },
+    "ia_local": {
+      "id": "ia_local",
+      "nome": "Ponte de IA Local Compacta (ONNX / TFLite)",
+      "finalidade": "Executar opcionalmente segmentação multiclasse (selfie_multiclass_256x256.tflite / hair_segmenter.tflite) e restauração por tiles (realesr-general-x4v3.onnx / GFPGANv1.4.onnx) sem simular IA.",
+      "estado": "aguardando_modelo_ou_runtime",
+      "habilitado": false,
+      "tecnologia": "Segmentação TFLite 6 Classes + Restauração ONNX por Blocos (Tiles)",
+      "biblioteca_modelo": "onnxruntime / tflite-runtime + arquivo em models/local_ai/",
+      "compatibilidade_android": "Compatível apenas em ARM64 (>= 3 GB RAM) se empacotado no APK",
+      "arquivo_codigo": "engine/local_ai_bridge.py",
+      "parametros": {
+        "usar_se_disponivel": false
+      }
+    }
+  }
+}

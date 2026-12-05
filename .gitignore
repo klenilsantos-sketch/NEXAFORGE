@@ -38,3 +38,7 @@ NexaForgeStudio/app/src/main/cpp/third_party/
 *.apks
 *.jks
 *.keystore
+NexaForgeStudio-termux-adapted.zip
+__pycache__/
+*.pyc
+

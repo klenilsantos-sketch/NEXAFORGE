@@ -58,6 +58,7 @@ class MnnModelStore(
             return true
         }
         return try {
+            runCatching { System.loadLibrary("c++_shared") }
             System.loadLibrary("stable_diffusion_core")
             true
         } catch (_: UnsatisfiedLinkError) {

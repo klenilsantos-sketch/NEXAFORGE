@@ -178,6 +178,10 @@ class NexaForgeApp : Application() {
     }
 
     private fun loadNativeBridge() {
+        // Quando compilado via fallback c++_shared no Termux, garante o carregamento prévio da STL
+        // sem falhar em builds c++_static (CI/NDK).
+        runCatching { System.loadLibrary("c++_shared") }
+
         var jniLoaded = false
         var abi = "desconhecida"
         try {

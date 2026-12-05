@@ -20,6 +20,10 @@ captures/
 *.pt
 *.pth
 
-# Signing keys
+# Signing keys & logs/cache
 *.jks
 *.keystore
+__pycache__/
+*.pyc
+*.log
+

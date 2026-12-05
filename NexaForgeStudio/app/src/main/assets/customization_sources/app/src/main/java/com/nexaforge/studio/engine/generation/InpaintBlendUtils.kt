@@ -28,6 +28,9 @@ object InpaintBlendUtils {
     private const val FEATHER_DIVISOR = 32
     private const val MIN_FEATHER_PX = 16
 
+    @Volatile
+    var nativeChamferDistanceProvider: ((IntArray, Int, Int) -> IntArray?)? = null
+
     fun blendInpaintResult(
         originalBitmap: Bitmap,
         cropRect: Rect,
@@ -147,7 +150,17 @@ object InpaintBlendUtils {
         }
     }
 
+    fun computeChamferDistanceForMask(maskPixels: IntArray, w: Int, h: Int): IntArray? {
+        return chamferDistanceFromMask(maskPixels, w, h)
+    }
+
     internal fun chamferDistanceFromMask(maskPixels: IntArray, w: Int, h: Int): IntArray? {
+        if (w <= 0 || h <= 0 || maskPixels.size < w * h) return null
+        val nativeResult = runCatching { nativeChamferDistanceProvider?.invoke(maskPixels, w, h) }.getOrNull()
+        if (nativeResult != null && nativeResult.size == maskPixels.size) {
+            return nativeResult
+        }
+
         val far = Int.MAX_VALUE / 2
         val dist = IntArray(maskPixels.size)
         var anyPainted = false

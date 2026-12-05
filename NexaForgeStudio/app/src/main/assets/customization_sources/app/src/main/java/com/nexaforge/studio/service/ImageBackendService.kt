@@ -208,6 +208,7 @@ class ImageBackendService : Service() {
     private fun ensureCoreLibraryLoaded() {
         if (coreLibraryLoaded) return
         try {
+            runCatching { System.loadLibrary("c++_shared") }
             System.loadLibrary("stable_diffusion_core")
             coreLibraryLoaded = true
         } catch (error: UnsatisfiedLinkError) {

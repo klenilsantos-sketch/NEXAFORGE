@@ -53,6 +53,17 @@ NexaForgeStudio/
     └── RISCOS_E_BLOQUEIOS.md
 ```
 
+## Compilação nativa no Termux (Android ARM64)
+O projeto possui suporte completo para compilação direta em smartphone ARM64 via **Termux** sem PC, preservando o build de CI (`.github/workflows/main.yml` e `codemagic.yaml`). Consulte o guia completo em `docs/TERMUX_BUILD.md`:
+
+```bash
+bash scripts/termux_setup_env.sh
+./scripts/fetch_native_deps.sh
+./scripts/termux_build_native.sh --skip-fetch
+./scripts/termux_build_apk.sh --debug
+```
+
 ## Referências obrigatórias
 - `public/assets/aistudio/Manual_NexaForge_Studio_Implementacao_0acf787f.pdf`
 - `public/assets/aistudio/Manual_2_NexaForge_Arquitetura_Codigos_88dfaa69.pdf`
+- `docs/TERMUX_BUILD.md`

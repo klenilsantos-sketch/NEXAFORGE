@@ -1,10 +1,11 @@
 workflows:
-  nexaforge-android:
-    name: NexaForge Studio - Android APK
+  nexaforge-flutter-android:
+    name: NexaForge Studio (Flutter) - Android APK
     max_build_duration: 120
     instance_type: linux_x2
 
     environment:
+      flutter: stable
       vars:
         ANDROID_NDK_VERSION: "27.0.12077973"
         ANDROID_CMAKE_VERSION: "3.22.1"
@@ -24,38 +25,26 @@ workflows:
             "ndk;27.0.12077973" \
             "cmake;3.22.1"
 
-      - name: Preparar projeto Android
+      - name: Preparar bibliotecas nativas C++/Rust
         script: |
           set -e
-          cd NexaForgeStudio
+          cd android
           chmod +x gradlew
           chmod +x scripts/fetch_native_deps.sh
-          echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
-
-      - name: Preparar bibliotecas nativas
-        script: |
-          set -e
-          cd NexaForgeStudio
           rustup target add aarch64-linux-android
           ./scripts/fetch_native_deps.sh
 
-      - name: Compilar APK Android
+      - name: Instalar pacotes Flutter, analisar e testar
         script: |
           set -e
-          cd NexaForgeStudio
-          ./gradlew --no-daemon clean assembleDebug
+          flutter pub get
+          flutter analyze
+          flutter test
 
-      - name: Verificar APK gerado
+      - name: Compilar APK Flutter Debug
         script: |
           set -e
-          APK="NexaForgeStudio/app/build/outputs/apk/debug/app-debug.apk"
-          if [ ! -f "$APK" ]; then
-            echo "ERRO: APK não encontrado."
-            exit 1
-          fi
-          ls -lh "$APK"
-          echo "APK encontrado com sucesso."
+          flutter build apk --debug --target-platform android-arm64
 
     artifacts:
-      - NexaForgeStudio/app/build/outputs/apk/debug/*.apk
-      - NexaForgeStudio/app/build/outputs/mapping/**/*.txt
+      - build/app/outputs/flutter-apk/*.apk

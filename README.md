@@ -1,46 +1,19 @@
-# NexaForge Studio
+# NexaForge Studio & AutoVitrine Nexa (Flutter)
 
-Aplicação Android nativa (`NexaForgeStudio/`, Kotlin + Jetpack Compose + NDK/MNN CPU) acompanhada do ambiente Web/Node local (`server.ts` + `src/`) para gerenciamento, testes e execução CPU offline via ONNX Runtime.
+Aplicação **100% convertida para Flutter** na raiz do repositório (`pubspec.yaml`, `lib/`, `assets/`, `test/` e `android/`), preservando integralmente a arquitetura original:
 
-## Estrutura do repositório no GitHub
+- **Vitrine Comercial de Veículos (`AutoVitrine Nexa`)** completamente isolada da área interna (`vehicle_home`, `vehicle_catalog`, `vehicle_details`, `vehicle_contact`, `vehicle_settings`).
+- **Área Interna Técnica (`NexaForge Studio`)** acessada exclusivamente via **Configurações da Loja → Fazer Backup**: `home`, `image_editor`, `selection` (**IA 1**), `refinement` (**IA 2**), `generation` (**6 IAs registradas + 2ª passagem**), `prompt_studio`, `history`, `settings`, `settings_backups` e `customization`.
+- **Governança e Restrições**: **Módulo 1** (`GenerationRestrictionsEngine`), **Módulo 2** (`MaskRestrictionsEngine` com selo criptográfico SHA-256) e **Motor Central** (`MotorCentralGeracaoEdicao`) com perfis **Familiar**, **Cinematográfico**, **Documentário** e **Personalizado**.
+- **Camada Nativa Android (`android/`)**: integra via `MethodChannel` o código Kotlin/C++/JNI original (`MlKitSegmentationEngine`, `LocalEdgeMattingRefiner` com ONNX `u2net_human_seg`, `ImageBackendService` com `libstable_diffusion_core.so` e `libMNN.so`), além de fallback determinístico em Dart CPU quando executado sem bibliotecas nativas.
 
-- `NexaForgeStudio/` — Projeto Android Gradle completo (APK `arm64-v8a`, bibliotecas nativas C++/JNI `libnexaforge_native.so`, `libMNN.so` e `libstable_diffusion_core.so`).
-- `.github/workflows/build-android-apk.yml` — Workflow do GitHub Actions para executar `testDebugUnitTest`, gerar os APKs `debug` e `release` e disponibilizá-los para download.
-- `.github/workflows/web-ci.yml` — Workflow de verificação TypeScript e build Vite.
-- `scripts/download_local_models.sh` — Script para baixar localmente os pesos ONNX CPU (>100 MB, não versionados no Git).
-
-## Como gerar e baixar o APK no GitHub
-
-1. Envie este repositório para o GitHub (`main` ou `master`).
-2. Acesse a aba **Actions** no GitHub e selecione o workflow **Build Android APK (NexaForge Studio)** (ele executa automaticamente a cada `push` ou pode ser iniciado manualmente via **Run workflow**).
-3. Ao concluir, baixe o APK em **Artifacts**:
-   - `nexaforge-studio-debug-apk` (`app-debug.apk`)
-   - `nexaforge-studio-release-apk` (`app-release.apk`)
-4. Para publicar uma **GitHub Release** com os APKs anexados automaticamente, crie e envie uma tag de versão (`git tag v1.0.0 && git push origin v1.0.0`).
-
-### Assinatura de Release opcional no GitHub
-
-Sem Secrets extras, o build `release` usa a assinatura debug para permitir instalação direta em aparelhos Android. Para assinar com sua chave de produção, cadastre os seguintes Secrets em **Settings → Secrets and variables → Actions**:
-
-- `ANDROID_KEYSTORE_BASE64` (arquivo `.keystore`/`.jks` codificado em base64)
-- `ANDROID_KEYSTORE_PASSWORD`
-- `ANDROID_KEY_ALIAS`
-- `ANDROID_KEY_PASSWORD`
-
-## Compilação local do APK
+## Como compilar e executar
 
 ```bash
-cd NexaForgeStudio
-chmod +x ./gradlew
-./gradlew testDebugUnitTest assembleDebug assembleRelease
+flutter pub get
+flutter analyze
+flutter test
+flutter run
 ```
 
-Os APKs gerados ficam em `NexaForgeStudio/app/build/outputs/apk/`.
-
-## Instalação e execução local do servidor Web/Node
-
-```bash
-npm install
-bash scripts/download_local_models.sh
-npm run dev
-```
+Consulte [`MIGRATION_REPORT.md`](./MIGRATION_REPORT.md) para o relatório completo da conversão.

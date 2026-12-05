@@ -28,6 +28,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class PipelineAndParameterLimitsUnitTest {
 
@@ -70,9 +71,13 @@ class PipelineAndParameterLimitsUnitTest {
         ): GenerationResult {
             generateCalled = true
             onProgress(GenerationProgress(1, request.steps, 1.0f, "Concluído"))
+            val outFile = File.createTempFile("nf_pipeline_out_", ".png").apply {
+                deleteOnExit()
+                writeBytes(byteArrayOf(1, 2, 3, 4))
+            }
             return GenerationResult(
                 success = true,
-                outputImagePath = "/tmp/fake_output.png",
+                outputImagePath = outFile.absolutePath,
                 durationMillis = 1234L,
                 usedSeed = request.seed
             )
@@ -158,48 +163,38 @@ class PipelineAndParameterLimitsUnitTest {
             engineSummary = "IA 1"
         )
 
-        var blockedUnapproved = false
-        try {
-            useCase.execute(
-                GenerationRequest(
-                    mode = GenerationMode.INPAINT,
-                    promptPositive = "portrait",
-                    inputImageBase64 = "QUJD",
-                    maskBase64 = "WFla",
-                    selection = unapprovedSelection,
-                    width = 256,
-                    height = 256,
-                    steps = 8
-                )
+        val blockedUnapproved = useCase.execute(
+            GenerationRequest(
+                mode = GenerationMode.INPAINT,
+                promptPositive = "portrait",
+                inputImageBase64 = "QUJD",
+                maskBase64 = "WFla",
+                selection = unapprovedSelection,
+                width = 256,
+                height = 256,
+                steps = 8
             )
-        } catch (_: IllegalArgumentException) {
-            blockedUnapproved = true
-        }
-        assertTrue("Geração deve ser bloqueada se seleção não foi aprovada", blockedUnapproved)
+        )
+        assertFalse("Geração deve ser bloqueada se seleção não foi aprovada", blockedUnapproved.success)
         assertFalse("Motor de geração não pode rodar antes da aprovação", fakeEngine.generateCalled)
 
-        // Flag booleana sem selo SHA-256 também deve ser bloqueada pela aprovação segura
-        var blockedFakeApproval = false
-        try {
-            useCase.execute(
-                GenerationRequest(
-                    mode = GenerationMode.INPAINT,
-                    promptPositive = "portrait",
-                    inputImageBase64 = "QUJD",
-                    maskBase64 = "WFla",
-                    selection = unapprovedSelection.copy(approved = true),
-                    width = 256,
-                    height = 256,
-                    steps = 8
-                )
+        // Flag booleana sem selo SHA-256 também deve ser bloqueada pela aprovação segura no Módulo 2
+        val blockedFakeApproval = useCase.execute(
+            GenerationRequest(
+                mode = GenerationMode.INPAINT,
+                promptPositive = "portrait",
+                inputImageBase64 = "QUJD",
+                maskBase64 = "WFla",
+                selection = unapprovedSelection.copy(approved = true),
+                width = 256,
+                height = 256,
+                steps = 8
             )
-        } catch (_: IllegalArgumentException) {
-            blockedFakeApproval = true
-        }
-        assertTrue("Aprovação sem selo SHA-256 deve ser bloqueada", blockedFakeApproval)
+        )
+        assertFalse("Aprovação sem selo SHA-256 deve ser bloqueada", blockedFakeApproval.success)
         assertFalse("Motor de geração não pode rodar com aprovação sem selo", fakeEngine.generateCalled)
 
-        // INPAINT com seleção contendo apenas máscaras travadas deve falhar no coordenador
+        // INPAINT com seleção contendo apenas máscaras travadas deve ser recusado no Módulo 2 (Motor Central)
         val lockedOnlySelection = unapprovedSelection.copy(
             masks = listOf(
                 RegionMask(
@@ -216,13 +211,20 @@ class PipelineAndParameterLimitsUnitTest {
                 )
             )
         ).withSafeApproval(includeDiskFileHashes = false)
-        var blockedAllLocked = false
-        try {
-            coordinator.assertSelectionApprovedForGeneration(lockedOnlySelection, GenerationMode.INPAINT)
-        } catch (_: IllegalArgumentException) {
-            blockedAllLocked = true
-        }
-        assertTrue("INPAINT sem nenhuma máscara desbloqueada deve ser bloqueado", blockedAllLocked)
+        val lockedRes = useCase.execute(
+            GenerationRequest(
+                mode = GenerationMode.INPAINT,
+                promptPositive = "portrait",
+                inputImageBase64 = "QUJD",
+                maskBase64 = "WFla",
+                selection = lockedOnlySelection,
+                width = 256,
+                height = 256,
+                steps = 8
+            )
+        )
+        assertFalse("INPAINT sem nenhuma máscara desbloqueada deve ser bloqueado", lockedRes.success)
+        assertFalse("Motor de geração não deve rodar quando todas as máscaras estão bloqueadas", fakeEngine.generateCalled)
 
         // Com seleção aprovada com selo seguro e parâmetros válidos: descarrega IA 1 e executa geração
         val approvedSelection = unapprovedSelection.withSafeApproval(includeDiskFileHashes = false)

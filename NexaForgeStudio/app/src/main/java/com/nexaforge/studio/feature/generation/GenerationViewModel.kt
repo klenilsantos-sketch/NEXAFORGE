@@ -32,7 +32,6 @@ import com.nexaforge.studio.engine.generation.ModelDownloadProgress
 import com.nexaforge.studio.engine.orchestration.AiPipelineCoordinator
 import com.nexaforge.studio.engine.orchestration.Ia2Decision
 import com.nexaforge.studio.engine.orchestration.Ia2PostGenerationEvaluator
-import com.nexaforge.studio.engine.restrictions.MaskRestrictionStage
 import com.nexaforge.studio.prompt.PromptWeightEditor
 import com.nexaforge.studio.service.BackendRuntimeBus
 import com.nexaforge.studio.ui.components.TaskVisualState
@@ -415,29 +414,12 @@ class GenerationViewModel(
                     "img2img selecionado; requer vae_encoder.mnn instalado no modelo."
                 else -> null
             }
-            GenerationMode.INPAINT -> {
-                val maskEval = motorCentral?.let { mc ->
-                    mc.maskRestrictionsEngine.evaluate(
-                        stage = MaskRestrictionStage.PRE_INPAINT_OR_GENERATION,
-                        mode = GenerationMode.INPAINT,
-                        selection = current.activeSelection,
-                        originalImagePath = current.activeProject?.originalImagePath,
-                        promptPositive = current.promptPositive,
-                        promptNegative = current.promptNegative,
-                        targetRegionIds = current.selectedRegionIds,
-                        activeProfile = mc.getSnapshot().activeProfileState,
-                        workspacePolicy = mc.getWorkspaceRulesPolicy(),
-                        requireFilesOnDisk = current.activeSelection?.masks?.isNotEmpty() == true
-                    )
-                }
-                when {
-                    current.activeProject?.originalImagePath.isNullOrBlank() ->
-                        "Importe uma foto e gere a seleção para usar inpaint."
-                    maskEval != null && !maskEval.allowed -> maskEval.blockingReason
-                    current.capabilities?.supportsImg2Img == false ->
-                        "inpaint selecionado; requer vae_encoder.mnn instalado no modelo."
-                    else -> null
-                }
+            GenerationMode.INPAINT -> when {
+                current.activeProject?.originalImagePath.isNullOrBlank() ->
+                    "Importe uma foto e gere a seleção para usar inpaint."
+                current.capabilities?.supportsImg2Img == false ->
+                    "inpaint selecionado; requer vae_encoder.mnn instalado no modelo."
+                else -> null
             }
         }
         _uiState.update {
@@ -562,9 +544,7 @@ class GenerationViewModel(
                         seed = snapshot.seed,
                         scheduler = snapshot.scheduler,
                         denoiseStrength = snapshot.denoiseStrength,
-                        maxCpuEdgePx = maxEdge,
-                        activeProfile = motorCentral?.getSnapshot()?.activeProfileState,
-                        workspacePolicy = motorCentral?.getWorkspaceRulesPolicy()
+                        maxCpuEdgePx = maxEdge
                     )
                 }
             }
@@ -657,6 +637,9 @@ class GenerationViewModel(
                         recordedAtMillis = System.currentTimeMillis()
                     )
 
+                    val reportNotice = result.adminReportId?.let {
+                        " Relatório de falha dos módulos salvo na Área de Relatórios do Admin ($it)."
+                    }.orEmpty()
                     _uiState.update { current ->
                         current.copy(
                             resultBitmap = generatedBmp,
@@ -684,7 +667,7 @@ class GenerationViewModel(
                             progressFraction = 1f,
                             taskState = TaskVisualState.CONCLUIDO,
                             statusDetail = "Concluído (${mapped.request.mode.wireValue}) em ${result.durationMillis} ms",
-                            feedbackMessage = "1ª IA concluiu ($benchKey: ${result.durationMillis} ms). Você pode passar o resultado com os mesmos prompts para a 2ª IA."
+                            feedbackMessage = "1ª IA concluiu ($benchKey: ${result.durationMillis} ms). Você pode passar o resultado com os mesmos prompts para a 2ª IA.$reportNotice"
                         )
                     }
                 } else {

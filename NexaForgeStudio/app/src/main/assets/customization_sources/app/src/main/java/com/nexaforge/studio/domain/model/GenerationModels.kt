@@ -241,7 +241,9 @@ data class GenerationResult(
     val outputImagePath: String? = null,
     val durationMillis: Long = 0L,
     val usedSeed: Long = 42L,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val adminReportId: String? = null,
+    val restrictionFailureWarnings: List<String> = emptyList()
 )
 
 sealed class SseEventParsed {

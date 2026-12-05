@@ -415,9 +415,21 @@ object SourceCatalog {
             purpose = "MÓDULO 2 — Motor de Máscaras e suas Restrições (seleção, aprovação SHA-256, regiões, pessoas/menores, original vs pretendido, pré-INPAINT).",
             reloadNature = ReloadNature.REQUIRES_APK_REBUILD,
             dependencies = listOf("SelectionModels.kt", "GenerationModels.kt", "AppDiagnosticsCenter.kt"),
-            callers = listOf("MotorCentralGeracaoEdicao.kt", "AiPipelineCoordinator.kt", "SegmentationRepository.kt", "GenerationRequestMapper.kt", "MnnGenerationAdapter.kt", "CustomizationViewModel.kt"),
+            callers = listOf("MotorCentralGeracaoEdicao.kt", "SegmentationRepository.kt", "CustomizationViewModel.kt"),
             isProtectedCore = true,
             defaultContent = "// Carregado do asset real MaskRestrictionsEngine.kt"
+        ),
+        CatalogFileEntry(
+            relativePath = "app/src/main/java/com/nexaforge/studio/engine/restrictions/AdminRestrictionReports.kt",
+            displayName = "AdminRestrictionReports.kt",
+            module = SourceModule.FUNCOES,
+            language = SourceLanguage.KOTLIN,
+            purpose = "Modelos e repositório persistido da Área de Relatórios do Admin para falhas dos Módulos 1 e 2 sem bloqueio da geração.",
+            reloadNature = ReloadNature.REQUIRES_APK_REBUILD,
+            dependencies = listOf("JSONObject", "StateFlow"),
+            callers = listOf("MotorCentralGeracaoEdicao.kt", "SegmentationRepository.kt", "CustomizationViewModel.kt", "CustomizationScreen.kt"),
+            isProtectedCore = false,
+            defaultContent = "// Carregado do asset real AdminRestrictionReports.kt"
         ),
         CatalogFileEntry(
             relativePath = "app/src/main/java/com/nexaforge/studio/engine/image_processing/ImageImportAndEditProcessor.kt",

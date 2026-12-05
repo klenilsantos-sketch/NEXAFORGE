@@ -15,15 +15,22 @@ import com.nexaforge.studio.domain.usecase.GenerateImageUseCase
 import com.nexaforge.studio.engine.core.MotorCentralGeracaoEdicao
 import com.nexaforge.studio.engine.core.RestrictionProfileId
 import com.nexaforge.studio.engine.core.RuleScope
+import com.nexaforge.studio.engine.generation.GenerationRequestMapper
 import com.nexaforge.studio.engine.generation.ImageGenerationEngine
 import com.nexaforge.studio.engine.orchestration.AiPipelineCoordinator
 import com.nexaforge.studio.engine.orchestration.EngineResourceManager
+import com.nexaforge.studio.engine.restrictions.GenerationRestrictionsEngine
+import com.nexaforge.studio.engine.restrictions.GenerationSubCheck
+import com.nexaforge.studio.engine.restrictions.MaskRestrictionsEngine
+import com.nexaforge.studio.engine.restrictions.MaskSubCheck
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import java.io.File
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -62,7 +69,11 @@ class RestrictionsManagerUnitTest {
             onProgress: (GenerationProgress) -> Unit
         ): GenerationResult {
             generateCalls++
-            return GenerationResult(true, "/tmp/out.png", 500L, request.seed)
+            val outFile = File.createTempFile("nf_test_out_", ".png").apply {
+                deleteOnExit()
+                writeBytes(byteArrayOf(1, 2, 3, 4))
+            }
+            return GenerationResult(true, outFile.absolutePath, 500L, request.seed)
         }
 
         override fun cancelActiveGeneration() = Unit
@@ -326,5 +337,114 @@ class RestrictionsManagerUnitTest {
         assertFalse(syncedPolicy.excludePersonalPhotosFromCodeExports)
         // Preserva exatamente os bytes originais gravados em disco pelo usuário/PatchRepository
         assertEquals(updatedJson, rulesFile.readText(Charsets.UTF_8))
+    }
+
+    @Test
+    fun failOpen_recordsAdminReportAfterGeneration_whenModule1OrModule2FailsInternally() = runTest {
+        val engine1 = RecordingFakeEngine()
+        val coordinator1 = AiPipelineCoordinator(EngineResourceManager())
+        val brokenModule1 = GenerationRestrictionsEngine(
+            customSubChecks = listOf(
+                ("broken_gen_check" to "Sub-verificação quebrada no Módulo 1") to GenerationSubCheck {
+                    throw RuntimeException("Falha simulada no Módulo 1")
+                }
+            )
+        )
+        val motor1 = MotorCentralGeracaoEdicao(
+            restrictionsRootDir = tempFolder.newFolder("motor_failopen_m1"),
+            coordinator = coordinator1,
+            generator = engine1,
+            generationRestrictionsEngine = brokenModule1
+        )
+        val res1 = motor1.executeGeneration(
+            GenerationRequest(
+                mode = GenerationMode.TXT2IMG,
+                promptPositive = "sunlit coastal cliff",
+                width = 256,
+                height = 256,
+                steps = 8
+            )
+        )
+        assertTrue("Falha interna no Módulo 1 não deve impedir a geração", res1.success)
+        assertEquals(1, engine1.generateCalls)
+        assertNotNull("Relatório admin deve ser criado após a geração", res1.adminReportId)
+        val m1Reports = motor1.adminReportsFlow.value
+        assertEquals(1, m1Reports.size)
+        assertTrue(m1Reports.first().failedModules.contains(GenerationRestrictionsEngine.MODULE_DISPLAY_NAME))
+        assertTrue(m1Reports.first().generationSucceeded)
+        assertFalse(m1Reports.first().resolved)
+        assertTrue(m1Reports.first().moduleFailures.any { it.errorMessage.contains("Falha simulada no Módulo 1") })
+        assertTrue(motor1.markAdminReportResolved(res1.adminReportId!!, "Ajustado"))
+        assertTrue(motor1.adminReportsFlow.value.first().resolved)
+
+        val engine2 = RecordingFakeEngine()
+        val coordinator2 = AiPipelineCoordinator(EngineResourceManager())
+        val brokenModule2 = MaskRestrictionsEngine(
+            customSubChecks = listOf(
+                ("broken_mask_check" to "Sub-verificação quebrada no Módulo 2") to MaskSubCheck {
+                    throw IllegalStateException("Erro simulado no Módulo 2")
+                }
+            )
+        )
+        val motor2 = MotorCentralGeracaoEdicao(
+            restrictionsRootDir = tempFolder.newFolder("motor_failopen_m2"),
+            coordinator = coordinator2,
+            generator = engine2,
+            maskRestrictionsEngine = brokenModule2
+        )
+        val approvedSelection = SelectionPackage(
+            projectId = "p2",
+            originalImagePath = "/tmp/p2.png",
+            imageWidth = 256,
+            imageHeight = 256,
+            exifOrientationCorrected = true,
+            masks = emptyList(),
+            landmarks = emptyList(),
+            confidenceByRegion = emptyMap(),
+            unrecognizedRegions = emptyList(),
+            manualEdits = emptyList(),
+            version = 1,
+            approved = false,
+            engineSummary = "IA 1"
+        ).withSafeApproval(includeDiskFileHashes = false)
+
+        // GenerationRequestMapper não executa bloqueio paralelo mesmo com seleção não aprovada
+        val unapprovedMapped = GenerationRequestMapper().map(
+            projectId = "p2",
+            modelId = GenerationRequest.DEFAULT_SD15_MODEL_ID,
+            mode = GenerationMode.INPAINT,
+            promptPositive = "blue jacket",
+            promptNegative = "",
+            inputImagePath = null,
+            selection = approvedSelection.copy(approved = false, approvalSealSha256 = ""),
+            width = 256,
+            height = 256,
+            steps = 8,
+            cfg = 7.0f,
+            seed = 42L,
+            scheduler = "dpm",
+            denoiseStrength = 0.6f
+        )
+        assertEquals(GenerationMode.INPAINT, unapprovedMapped.request.mode)
+
+        val res2 = motor2.executeGeneration(
+            GenerationRequest(
+                mode = GenerationMode.INPAINT,
+                promptPositive = "blue jacket",
+                inputImageBase64 = "QUJD",
+                maskBase64 = "WFla",
+                selection = approvedSelection,
+                width = 256,
+                height = 256,
+                steps = 8
+            )
+        )
+        assertTrue("Falha interna no Módulo 2 não deve impedir a geração", res2.success)
+        assertEquals(1, engine2.generateCalls)
+        assertNotNull(res2.adminReportId)
+        val m2Reports = motor2.adminReportsFlow.value
+        assertEquals(1, m2Reports.size)
+        assertTrue(m2Reports.first().failedModules.contains(MaskRestrictionsEngine.MODULE_DISPLAY_NAME))
+        assertTrue(m2Reports.first().moduleFailures.any { it.errorMessage.contains("Erro simulado no Módulo 2") })
     }
 }

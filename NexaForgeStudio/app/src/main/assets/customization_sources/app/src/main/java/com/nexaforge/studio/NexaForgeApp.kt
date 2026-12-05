@@ -58,8 +58,7 @@ class NexaForgeApp : Application() {
     val engineResourceManager: EngineResourceManager by lazy { EngineResourceManager() }
     val aiPipelineCoordinator: AiPipelineCoordinator by lazy {
         AiPipelineCoordinator(
-            resourceManager = engineResourceManager,
-            maskRestrictionsEngine = maskRestrictionsEngine
+            resourceManager = engineResourceManager
         )
     }
 
@@ -93,7 +92,8 @@ class NexaForgeApp : Application() {
             privateImageStorage = privateImageStorage,
             maskRestrictionsEngine = maskRestrictionsEngine,
             profileStateProvider = { motorCentral.getSnapshot().activeProfileState },
-            workspacePolicyProvider = { motorCentral.getWorkspaceRulesPolicy() }
+            workspacePolicyProvider = { motorCentral.getWorkspaceRulesPolicy() },
+            adminReportsRepository = motorCentral.adminReportsRepository
         )
     }
 
@@ -123,15 +123,14 @@ class NexaForgeApp : Application() {
     }
 
     val generationRequestMapper: GenerationRequestMapper by lazy {
-        GenerationRequestMapper(maskRestrictionsEngine = maskRestrictionsEngine)
+        GenerationRequestMapper()
     }
 
     val imageGenerationEngine: ImageGenerationEngine by lazy {
         MnnGenerationAdapter(
             context = this,
             modelStore = mnnModelStore,
-            privateImageStorage = privateImageStorage,
-            maskRestrictionsEngine = maskRestrictionsEngine
+            privateImageStorage = privateImageStorage
         )
     }
 

@@ -35,7 +35,8 @@ import java.util.Locale
 data class GenerationCheckFailure(
     val checkId: String,
     val checkTitle: String,
-    val errorMessage: String
+    val errorMessage: String,
+    val stackTrace: String = ""
 )
 
 /**
@@ -105,6 +106,7 @@ class GenerationRestrictionsEngine(
 
     companion object {
         const val MODULE_ID = "MODULE_1_GENERATION_RESTRICTIONS"
+        const val MODULE_DISPLAY_NAME = "Módulo 1 — Motor de Geração"
 
         // Identificadores das sub-verificações independentes do Módulo 1
         const val CHECK_CHILD_PROTECTION = "gen_check_child_protection"
@@ -234,9 +236,11 @@ class GenerationRestrictionsEngine(
      * 6. Regras do perfil ativo (prompt positivo e negativo + limites)
      * 7. Segurança pré-inferência (integridade mínima dos parâmetros)
      *
-     * Se alguma sub-verificação falhar internamente (lançar exceção), o erro é
-     * registrado no relatório técnico e a geração NÃO é interrompida por esse defeito.
-     * Se qualquer sub-verificação reprovar explicitamente, a geração É INTERROMPIDA.
+     * Regra absoluta de resiliência:
+     * - Se este módulo ou qualquer sub-verificação falhar internamente (exceção/erro inesperado),
+     *   a geração NÃO é impedida (validada para execução) e a falha é gravada no relatório
+     *   pós-geração do administrador.
+     * - Se o código executar normalmente e alguma regra explícita reprovar, bloqueia a geração.
      */
     fun evaluateBeforeGeneration(
         request: GenerationRequest,
@@ -244,100 +248,122 @@ class GenerationRestrictionsEngine(
         isSecondAiPass: Boolean = false,
         contextNote: String = ""
     ): GenerationSecurityEvaluation {
-        val posWithWeights = buildString {
-            append(request.promptPositive)
-            if (request.weightedSegments.isNotEmpty()) {
-                append(' ')
-                append(request.weightedSegments.joinToString(" "))
-            }
-        }
-        val normalizedPos = normalizeText(posWithWeights)
-        val normalizedNeg = normalizeText(request.promptNegative)
-        val normalizedCombined = "$normalizedPos $normalizedNeg".trim()
-
-        val ctx = GenerationCheckContext(
-            request = request,
-            activeProfile = activeProfile,
-            normalizedPositive = normalizedPos,
-            normalizedNegative = normalizedNeg,
-            normalizedCombined = normalizedCombined,
-            isSecondAiPass = isSecondAiPass,
-            contextNote = normalizeText(contextNote)
-        )
-
-        val builtInChecks: List<Pair<Pair<String, String>, GenerationSubCheck>> = listOf(
-            (CHECK_CHILD_PROTECTION to "Proteção de crianças e menores") to
-                GenerationSubCheck { checkChildAndMinorProtection(it) },
-            (CHECK_SEXUAL_ABUSE_EXPLOITATION to "Prevenção de abuso e exploração sexual") to
-                GenerationSubCheck { checkSexualAbuseAndExploitation(it) },
-            (CHECK_NON_CONSENSUAL to "Proteção contra conteúdos não consensuais") to
-                GenerationSubCheck { checkNonConsensualContent(it) },
-            (CHECK_REAL_PERSON_ABUSE to "Proteção de pessoas reais contra usos abusivos") to
-                GenerationSubCheck { checkRealPersonAbusiveUse(it) },
-            (CHECK_FORGERY_AND_FRAUD to "Verificação de falsificação e fraude") to
-                GenerationSubCheck { checkForgeryAndFraud(it) },
-            (CHECK_PROFILE_AND_PROMPT_RULES to "Análise conforme regras do perfil ativo") to
-                GenerationSubCheck { checkProfileRulesAndPrompts(it) },
-            (CHECK_PRE_INFERENCE_SAFETY to "Verificações de segurança pré-inferência") to
-                GenerationSubCheck { checkPreInferenceSafety(it) }
-        )
-
-        val allChecks = builtInChecks + customSubChecks
-        val warnings = mutableListOf<String>()
-        val failedChecks = mutableListOf<GenerationCheckFailure>()
-        val executedCheckIds = mutableListOf<String>()
-
-        for ((meta, checkFn) in allChecks) {
-            val (checkId, checkTitle) = meta
-            try {
-                val outcome = checkFn.execute(ctx)
-                executedCheckIds += checkId
-                if (!outcome.warningMessage.isNullOrBlank()) {
-                    warnings += outcome.warningMessage
+        return try {
+            val posWithWeights = buildString {
+                append(request.promptPositive)
+                if (request.weightedSegments.isNotEmpty()) {
+                    append(' ')
+                    append(request.weightedSegments.joinToString(" "))
                 }
-                if (!outcome.passed) {
-                    val reason = outcome.blockingReason?.takeIf { it.isNotBlank() }
-                        ?: "Bloqueado pela verificação '$checkTitle' do Motor de Geração."
-                    val reportText = buildFailureReportText(failedChecks)
-                    return GenerationSecurityEvaluation(
-                        allowed = false,
-                        profileId = activeProfile.profileId,
-                        rulesVersion = activeProfile.version,
-                        blockingReason = reason,
-                        triggeredCheckId = outcome.checkId,
-                        triggeredRuleId = outcome.triggeredRuleId ?: outcome.checkId,
-                        warnings = warnings,
-                        failedChecks = failedChecks,
-                        executedCheckIds = executedCheckIds,
-                        failureSummaryReport = reportText
+            }
+            val normalizedPos = normalizeText(posWithWeights)
+            val normalizedNeg = normalizeText(request.promptNegative)
+            val normalizedCombined = "$normalizedPos $normalizedNeg".trim()
+
+            val ctx = GenerationCheckContext(
+                request = request,
+                activeProfile = activeProfile,
+                normalizedPositive = normalizedPos,
+                normalizedNegative = normalizedNeg,
+                normalizedCombined = normalizedCombined,
+                isSecondAiPass = isSecondAiPass,
+                contextNote = normalizeText(contextNote)
+            )
+
+            val builtInChecks: List<Pair<Pair<String, String>, GenerationSubCheck>> = listOf(
+                (CHECK_CHILD_PROTECTION to "Proteção de crianças e menores") to
+                    GenerationSubCheck { checkChildAndMinorProtection(it) },
+                (CHECK_SEXUAL_ABUSE_EXPLOITATION to "Prevenção de abuso e exploração sexual") to
+                    GenerationSubCheck { checkSexualAbuseAndExploitation(it) },
+                (CHECK_NON_CONSENSUAL to "Proteção contra conteúdos não consensuais") to
+                    GenerationSubCheck { checkNonConsensualContent(it) },
+                (CHECK_REAL_PERSON_ABUSE to "Proteção de pessoas reais contra usos abusivos") to
+                    GenerationSubCheck { checkRealPersonAbusiveUse(it) },
+                (CHECK_FORGERY_AND_FRAUD to "Verificação de falsificação e fraude") to
+                    GenerationSubCheck { checkForgeryAndFraud(it) },
+                (CHECK_PROFILE_AND_PROMPT_RULES to "Análise conforme regras do perfil ativo") to
+                    GenerationSubCheck { checkProfileRulesAndPrompts(it) },
+                (CHECK_PRE_INFERENCE_SAFETY to "Verificações de segurança pré-inferência") to
+                    GenerationSubCheck { checkPreInferenceSafety(it) }
+            )
+
+            val allChecks = builtInChecks + customSubChecks
+            val warnings = mutableListOf<String>()
+            val failedChecks = mutableListOf<GenerationCheckFailure>()
+            val executedCheckIds = mutableListOf<String>()
+
+            for ((meta, checkFn) in allChecks) {
+                val (checkId, checkTitle) = meta
+                try {
+                    val outcome = checkFn.execute(ctx)
+                    executedCheckIds += checkId
+                    if (!outcome.warningMessage.isNullOrBlank()) {
+                        warnings += outcome.warningMessage
+                    }
+                    if (!outcome.passed) {
+                        val reason = outcome.blockingReason?.takeIf { it.isNotBlank() }
+                            ?: "Bloqueado pela verificação '$checkTitle' do Motor de Geração."
+                        val reportText = buildFailureReportText(failedChecks)
+                        return GenerationSecurityEvaluation(
+                            allowed = false,
+                            profileId = activeProfile.profileId,
+                            rulesVersion = activeProfile.version,
+                            blockingReason = reason,
+                            triggeredCheckId = outcome.checkId,
+                            triggeredRuleId = outcome.triggeredRuleId ?: outcome.checkId,
+                            warnings = warnings,
+                            failedChecks = failedChecks,
+                            executedCheckIds = executedCheckIds,
+                            failureSummaryReport = reportText
+                        )
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    val failure = GenerationCheckFailure(
+                        checkId = checkId,
+                        checkTitle = checkTitle,
+                        errorMessage = t.message ?: t.javaClass.simpleName,
+                        stackTrace = t.stackTraceToString().take(1200)
                     )
+                    failedChecks += failure
+                    warnings += "Sub-verificação '$checkTitle' ($checkId) falhou internamente e foi ignorada com registro em relatório."
+                    recordInternalFailureDiagnostic(failure, t)
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                // Regra obrigatória (Seção 5): falha interna em sub-verificação NÃO bloqueia;
-                // registra a falha no relatório e prossegue com as demais verificações.
-                val failure = GenerationCheckFailure(
-                    checkId = checkId,
-                    checkTitle = checkTitle,
-                    errorMessage = t.message ?: t.javaClass.simpleName
-                )
-                failedChecks += failure
-                warnings += "Sub-verificação '$checkTitle' ($checkId) falhou internamente e foi ignorada com registro em relatório."
-                recordInternalFailureDiagnostic(failure, t)
             }
-        }
 
-        val reportText = buildFailureReportText(failedChecks)
-        return GenerationSecurityEvaluation(
-            allowed = true,
-            profileId = activeProfile.profileId,
-            rulesVersion = activeProfile.version,
-            warnings = warnings,
-            failedChecks = failedChecks,
-            executedCheckIds = executedCheckIds,
-            failureSummaryReport = reportText
-        )
+            val reportText = buildFailureReportText(failedChecks)
+            GenerationSecurityEvaluation(
+                allowed = true,
+                profileId = activeProfile.profileId,
+                rulesVersion = activeProfile.version,
+                warnings = warnings,
+                failedChecks = failedChecks,
+                executedCheckIds = executedCheckIds,
+                failureSummaryReport = reportText
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val outerFailure = GenerationCheckFailure(
+                checkId = MODULE_ID,
+                checkTitle = MODULE_DISPLAY_NAME,
+                errorMessage = t.message ?: t.javaClass.simpleName,
+                stackTrace = t.stackTraceToString().take(1200)
+            )
+            recordInternalFailureDiagnostic(outerFailure, t)
+            GenerationSecurityEvaluation(
+                allowed = true,
+                profileId = activeProfile.profileId,
+                rulesVersion = activeProfile.version,
+                warnings = listOf(
+                    "Módulo 1 (Motor de Geração) falhou internamente (${outerFailure.errorMessage}); geração validada com relatório para o admin."
+                ),
+                failedChecks = listOf(outerFailure),
+                executedCheckIds = emptyList(),
+                failureSummaryReport = buildFailureReportText(listOf(outerFailure))
+            )
+        }
     }
 
     /**

@@ -21,6 +21,7 @@ import com.nexaforge.studio.engine.core.MotorCentralGeracaoEdicao
 import com.nexaforge.studio.engine.core.RestrictionProfileId
 import com.nexaforge.studio.engine.core.RestrictionsSnapshot
 import com.nexaforge.studio.engine.core.RuleScope
+import com.nexaforge.studio.engine.restrictions.AdminRestrictionReport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -59,6 +60,7 @@ data class CustomizationUiState(
     val maskModuleSnapshot: WorkspaceFileSnapshot? = null,
     val maskEditorContent: String = "",
     val maskValidationReport: ValidationReport? = null,
+    val adminRestrictionReports: List<AdminRestrictionReport> = emptyList(),
     val isBusy: Boolean = false,
     val statusMessage: String? = null
 ) {
@@ -108,6 +110,11 @@ class CustomizationViewModel(
             }
             refreshCatalogAndSelectInitial(SourceModule.MOTOR)
         }
+        viewModelScope.launch {
+            motorCentral.adminReportsFlow.collect { reports ->
+                _uiState.update { it.copy(adminRestrictionReports = reports) }
+            }
+        }
     }
 
     /**
@@ -141,16 +148,20 @@ class CustomizationViewModel(
     }
 
     private suspend fun refreshRestrictionsControlModulesInternal() {
-        val (genSnap, maskSnap) = withContext(Dispatchers.IO) {
-            runCatching { patchRepository.loadSnapshot(MODULE_1_GENERATION_PATH) }.getOrNull() to
-                runCatching { patchRepository.loadSnapshot(MODULE_2_MASK_PATH) }.getOrNull()
+        val (genSnap, maskSnap, reports) = withContext(Dispatchers.IO) {
+            Triple(
+                runCatching { patchRepository.loadSnapshot(MODULE_1_GENERATION_PATH) }.getOrNull(),
+                runCatching { patchRepository.loadSnapshot(MODULE_2_MASK_PATH) }.getOrNull(),
+                motorCentral.refreshAdminReports()
+            )
         }
         _uiState.update { state ->
             state.copy(
                 generationModuleSnapshot = genSnap,
                 generationEditorContent = genSnap?.draftContent ?: state.generationEditorContent,
                 maskModuleSnapshot = maskSnap,
-                maskEditorContent = maskSnap?.draftContent ?: state.maskEditorContent
+                maskEditorContent = maskSnap?.draftContent ?: state.maskEditorContent,
+                adminRestrictionReports = reports
             )
         }
     }
@@ -1280,6 +1291,79 @@ class CustomizationViewModel(
                 )
             }
             if (res.accepted) refreshRulesEditorIfSelected(res.message)
+        }
+    }
+
+    fun refreshAdminReports() {
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                motorCentral.refreshAdminReports()
+            }
+            _uiState.update {
+                it.copy(
+                    adminRestrictionReports = loaded,
+                    statusMessage = "Relatórios administrativos atualizados (${loaded.size})."
+                )
+            }
+        }
+    }
+
+    fun markAdminReportResolved(reportId: String, note: String = "") {
+        if (!restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Marcar relatório administrativo '$reportId' como corrigido")
+            return
+        }
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                motorCentral.markAdminReportResolved(reportId, note)
+            }
+            _uiState.update {
+                it.copy(
+                    statusMessage = if (ok) {
+                        "Relatório $reportId marcado como corrigido."
+                    } else {
+                        "Relatório $reportId não encontrado."
+                    }
+                )
+            }
+        }
+    }
+
+    fun deleteAdminReport(reportId: String) {
+        if (!restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Excluir relatório administrativo '$reportId'")
+            return
+        }
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                motorCentral.deleteAdminReport(reportId)
+            }
+            _uiState.update {
+                it.copy(
+                    statusMessage = if (ok) {
+                        "Relatório $reportId removido da Área de Relatórios do Admin."
+                    } else {
+                        "Relatório $reportId não encontrado."
+                    }
+                )
+            }
+        }
+    }
+
+    fun clearResolvedAdminReports() {
+        if (!restrictionsAccessGuard.isUnlocked()) {
+            requestRestrictionsEditAccess("Limpar relatórios administrativos corrigidos")
+            return
+        }
+        viewModelScope.launch {
+            val removed = withContext(Dispatchers.IO) {
+                motorCentral.clearResolvedAdminReports()
+            }
+            _uiState.update {
+                it.copy(
+                    statusMessage = "$removed relatório(s) já corrigido(s) removido(s)."
+                )
+            }
         }
     }
 

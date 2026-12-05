@@ -191,7 +191,7 @@ class CustomizationCenterUnitTest {
     }
 
     @Test
-    fun codeChangeValidator_generatesAccurateUnifiedDiffAndBlocksCoreSafeguardTampering() {
+    fun codeChangeValidator_generatesAccurateUnifiedDiffAndValidatesJsonSyntax() {
         val diff = CodeChangeValidator.buildUnifiedDiff(
             before = "linha 1\nlinha 2",
             after = "linha 1\nlinha 2 editada\nlinha 3"
@@ -201,17 +201,26 @@ class CustomizationCenterUnitTest {
         assertTrue(diff.deletions >= 1)
         assertTrue(diff.unifiedDiff.contains("+linha 2 editada"))
 
-        val coreRules = SourceCatalog.builtInEntries.first {
-            it.relativePath == "rules/safeguards_core.json"
+        val rulesEntry = SourceCatalog.builtInEntries.first {
+            it.relativePath == "rules/nexaforge_rules.json"
         }
-        val tamperedSafeguards = """
+        val invalidJson = "{ \"activeProfile\": "
+        val invalidReport = CodeChangeValidator.validate(rulesEntry, invalidJson)
+        assertFalse("JSON sintaticamente inválido deve falhar na validação", invalidReport.passed)
+
+        val validJson = """
             {
-              "immutableSafeguards": [],
-              "legalSafeguardsEditable": true
+              "activeProfile": "Familiar",
+              "version": 2,
+              "editableRules": {
+                "preserveLockedRegions": true,
+                "requireExifOrientationFix": true,
+                "excludePersonalPhotosFromCodeExports": true
+              }
             }
         """.trimIndent()
-        val report = CodeChangeValidator.validate(coreRules, tamperedSafeguards)
-        assertFalse("Salvaguardas centrais não podem ser esvaziadas ou liberadas", report.passed)
+        val validReport = CodeChangeValidator.validate(rulesEntry, validJson)
+        assertTrue("JSON válido deve passar sem travas extras: ${validReport.errors}", validReport.passed)
     }
 
     @Test
@@ -295,8 +304,11 @@ class CustomizationCenterUnitTest {
         assertFalse(guard.isUnlocked())
         assertEquals(RestrictionsAuthStep.LOCKED, guard.getState().step)
         assertTrue(guard.getState().isOfflineLocalOnly)
-        assertTrue(RestrictionsAccessGuard.isCentralRestrictionsFile("app/src/main/java/com/nexaforge/studio/engine/core/MotorCentralGeracaoEdicao.kt"))
-        assertTrue(RestrictionsAccessGuard.isCentralRestrictionsFile("rules/nexaforge_rules.json"))
+        assertTrue(RestrictionsAccessGuard.isCentralRestrictionsFile("app/src/main/java/com/nexaforge/studio/engine/restrictions/GenerationRestrictionsEngine.kt"))
+        assertTrue(RestrictionsAccessGuard.isCentralRestrictionsFile("app/src/main/java/com/nexaforge/studio/engine/restrictions/MaskRestrictionsEngine.kt"))
+        assertFalse(RestrictionsAccessGuard.isCentralRestrictionsFile("app/src/main/java/com/nexaforge/studio/engine/core/MotorCentralGeracaoEdicao.kt"))
+        assertFalse(RestrictionsAccessGuard.isCentralRestrictionsFile("rules/nexaforge_rules.json"))
+        assertFalse(RestrictionsAccessGuard.isCentralRestrictionsFile("rules/safeguards_core.json"))
         assertFalse(RestrictionsAccessGuard.isCentralRestrictionsFile("app/src/main/java/com/nexaforge/studio/feature/home/HomeScreen.kt"))
 
         // Etapa 1: cancelamento mantém bloqueado e registra CANCELLED

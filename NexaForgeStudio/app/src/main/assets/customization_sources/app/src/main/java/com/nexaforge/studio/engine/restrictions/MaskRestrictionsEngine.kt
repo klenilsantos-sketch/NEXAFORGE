@@ -48,7 +48,8 @@ enum class MaskRestrictionStage(val displayName: String) {
 data class MaskCheckFailure(
     val checkId: String,
     val checkTitle: String,
-    val errorMessage: String
+    val errorMessage: String,
+    val stackTrace: String = ""
 )
 
 /**
@@ -122,6 +123,7 @@ class MaskRestrictionsEngine(
 
     companion object {
         const val MODULE_ID = "MODULE_2_MASK_RESTRICTIONS"
+        const val MODULE_DISPLAY_NAME = "Módulo 2 — Motor de Máscaras"
 
         // Identificadores das sub-verificações independentes do Módulo 2
         const val CHECK_PRE_EDIT_SELECTION = "mask_check_pre_edit_selection"
@@ -270,95 +272,117 @@ class MaskRestrictionsEngine(
         hasPreEncodedMask: Boolean = false,
         requireApprovalSeal: Boolean = true
     ): MaskSecurityEvaluation {
-        val ctx = MaskCheckContext(
-            stage = stage,
-            mode = mode,
-            selection = selection,
-            originalImagePath = originalImagePath?.takeIf { it.isNotBlank() }
-                ?: selection?.originalImagePath,
-            promptPositive = promptPositive,
-            promptNegative = promptNegative,
-            targetRegionIds = targetRegionIds,
-            manualOperation = manualOperation,
-            manualRegionId = manualRegionId,
-            activeProfile = activeProfile,
-            workspacePolicy = workspacePolicy,
-            requireFilesOnDisk = requireFilesOnDisk,
-            hasPreEncodedMask = hasPreEncodedMask,
-            requireApprovalSeal = requireApprovalSeal
-        )
+        return try {
+            val ctx = MaskCheckContext(
+                stage = stage,
+                mode = mode,
+                selection = selection,
+                originalImagePath = originalImagePath?.takeIf { it.isNotBlank() }
+                    ?: selection?.originalImagePath,
+                promptPositive = promptPositive,
+                promptNegative = promptNegative,
+                targetRegionIds = targetRegionIds,
+                manualOperation = manualOperation,
+                manualRegionId = manualRegionId,
+                activeProfile = activeProfile,
+                workspacePolicy = workspacePolicy,
+                requireFilesOnDisk = requireFilesOnDisk,
+                hasPreEncodedMask = hasPreEncodedMask,
+                requireApprovalSeal = requireApprovalSeal
+            )
 
-        val builtInChecks: List<Pair<Pair<String, String>, MaskSubCheck>> = listOf(
-            (CHECK_PRE_EDIT_SELECTION to "Verificação da seleção antes da edição") to
-                MaskSubCheck { checkSelectionBeforeEdit(it) },
-            (CHECK_MASK_APPROVAL_SEAL to "Aprovação e integridade das máscaras") to
-                MaskSubCheck { checkMaskApprovalAndSeal(it) },
-            (CHECK_SELECTED_REGIONS to "Validação das regiões selecionadas") to
-                MaskSubCheck { checkSelectedRegions(it) },
-            (CHECK_PEOPLE_AND_MINORS to "Proteção de pessoas e menores") to
-                MaskSubCheck { checkPeopleAndMinorsProtection(it) },
-            (CHECK_ORIGINAL_VS_INTENDED to "Verificação do conteúdo original e resultado pretendido") to
-                MaskSubCheck { checkOriginalVsIntendedResult(it) },
-            (CHECK_ABUSIVE_NON_CONSENSUAL_EDIT to "Proteção contra edições abusivas ou não consensuais") to
-                MaskSubCheck { checkAbusiveOrNonConsensualEdit(it) },
-            (CHECK_PRE_INPAINT_GATE to "Verificação obrigatória antes do INPAINT") to
-                MaskSubCheck { checkPreInpaintGate(it) }
-        )
+            val builtInChecks: List<Pair<Pair<String, String>, MaskSubCheck>> = listOf(
+                (CHECK_PRE_EDIT_SELECTION to "Verificação da seleção antes da edição") to
+                    MaskSubCheck { checkSelectionBeforeEdit(it) },
+                (CHECK_MASK_APPROVAL_SEAL to "Aprovação e integridade das máscaras") to
+                    MaskSubCheck { checkMaskApprovalAndSeal(it) },
+                (CHECK_SELECTED_REGIONS to "Validação das regiões selecionadas") to
+                    MaskSubCheck { checkSelectedRegions(it) },
+                (CHECK_PEOPLE_AND_MINORS to "Proteção de pessoas e menores") to
+                    MaskSubCheck { checkPeopleAndMinorsProtection(it) },
+                (CHECK_ORIGINAL_VS_INTENDED to "Verificação do conteúdo original e resultado pretendido") to
+                    MaskSubCheck { checkOriginalVsIntendedResult(it) },
+                (CHECK_ABUSIVE_NON_CONSENSUAL_EDIT to "Proteção contra edições abusivas ou não consensuais") to
+                    MaskSubCheck { checkAbusiveOrNonConsensualEdit(it) },
+                (CHECK_PRE_INPAINT_GATE to "Verificação obrigatória antes do INPAINT") to
+                    MaskSubCheck { checkPreInpaintGate(it) }
+            )
 
-        val allChecks = builtInChecks + customSubChecks
-        val warnings = mutableListOf<String>()
-        val failedChecks = mutableListOf<MaskCheckFailure>()
-        val executedCheckIds = mutableListOf<String>()
+            val allChecks = builtInChecks + customSubChecks
+            val warnings = mutableListOf<String>()
+            val failedChecks = mutableListOf<MaskCheckFailure>()
+            val executedCheckIds = mutableListOf<String>()
 
-        for ((meta, checkFn) in allChecks) {
-            val (checkId, checkTitle) = meta
-            try {
-                val outcome = checkFn.execute(ctx)
-                executedCheckIds += checkId
-                if (!outcome.warningMessage.isNullOrBlank()) {
-                    warnings += outcome.warningMessage
-                }
-                if (!outcome.passed) {
-                    val reason = outcome.blockingReason?.takeIf { it.isNotBlank() }
-                        ?: "Bloqueado pela verificação '$checkTitle' do Motor de Máscaras."
-                    return MaskSecurityEvaluation(
-                        allowed = false,
-                        stage = stage,
-                        profileId = activeProfile.profileId,
-                        blockingReason = reason,
-                        triggeredCheckId = outcome.checkId,
-                        triggeredRuleId = outcome.triggeredRuleId ?: outcome.checkId,
-                        warnings = warnings,
-                        failedChecks = failedChecks,
-                        executedCheckIds = executedCheckIds,
-                        failureSummaryReport = buildFailureReportText(stage, failedChecks)
+            for ((meta, checkFn) in allChecks) {
+                val (checkId, checkTitle) = meta
+                try {
+                    val outcome = checkFn.execute(ctx)
+                    executedCheckIds += checkId
+                    if (!outcome.warningMessage.isNullOrBlank()) {
+                        warnings += outcome.warningMessage
+                    }
+                    if (!outcome.passed) {
+                        val reason = outcome.blockingReason?.takeIf { it.isNotBlank() }
+                            ?: "Bloqueado pela verificação '$checkTitle' do Motor de Máscaras."
+                        return MaskSecurityEvaluation(
+                            allowed = false,
+                            stage = stage,
+                            profileId = activeProfile.profileId,
+                            blockingReason = reason,
+                            triggeredCheckId = outcome.checkId,
+                            triggeredRuleId = outcome.triggeredRuleId ?: outcome.checkId,
+                            warnings = warnings,
+                            failedChecks = failedChecks,
+                            executedCheckIds = executedCheckIds,
+                            failureSummaryReport = buildFailureReportText(stage, failedChecks)
+                        )
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    val failure = MaskCheckFailure(
+                        checkId = checkId,
+                        checkTitle = checkTitle,
+                        errorMessage = t.message ?: t.javaClass.simpleName,
+                        stackTrace = t.stackTraceToString().take(1200)
                     )
+                    failedChecks += failure
+                    warnings += "Sub-verificação '$checkTitle' ($checkId) falhou internamente e foi registrada no relatório."
+                    recordInternalFailureDiagnostic(stage, failure, t)
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                // Política da Seção 5: falha interna de uma sub-verificação NÃO bloqueia;
-                // registra o módulo/verificação que falhou no relatório e prossegue.
-                val failure = MaskCheckFailure(
-                    checkId = checkId,
-                    checkTitle = checkTitle,
-                    errorMessage = t.message ?: t.javaClass.simpleName
-                )
-                failedChecks += failure
-                warnings += "Sub-verificação '$checkTitle' ($checkId) falhou internamente e foi registrada no relatório."
-                recordInternalFailureDiagnostic(stage, failure, t)
             }
-        }
 
-        return MaskSecurityEvaluation(
-            allowed = true,
-            stage = stage,
-            profileId = activeProfile.profileId,
-            warnings = warnings,
-            failedChecks = failedChecks,
-            executedCheckIds = executedCheckIds,
-            failureSummaryReport = buildFailureReportText(stage, failedChecks)
-        )
+            MaskSecurityEvaluation(
+                allowed = true,
+                stage = stage,
+                profileId = activeProfile.profileId,
+                warnings = warnings,
+                failedChecks = failedChecks,
+                executedCheckIds = executedCheckIds,
+                failureSummaryReport = buildFailureReportText(stage, failedChecks)
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val outerFailure = MaskCheckFailure(
+                checkId = MODULE_ID,
+                checkTitle = MODULE_DISPLAY_NAME,
+                errorMessage = t.message ?: t.javaClass.simpleName,
+                stackTrace = t.stackTraceToString().take(1200)
+            )
+            recordInternalFailureDiagnostic(stage, outerFailure, t)
+            MaskSecurityEvaluation(
+                allowed = true,
+                stage = stage,
+                profileId = activeProfile.profileId,
+                warnings = listOf(
+                    "Módulo 2 (Motor de Máscaras) falhou internamente (${outerFailure.errorMessage}); operação validada com relatório para o admin."
+                ),
+                failedChecks = listOf(outerFailure),
+                executedCheckIds = emptyList(),
+                failureSummaryReport = buildFailureReportText(stage, listOf(outerFailure))
+            )
+        }
     }
 
     /**

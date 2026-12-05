@@ -34,6 +34,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -53,6 +54,7 @@ import com.nexaforge.studio.customization.RestrictionsAuthStep
 import com.nexaforge.studio.customization.SourceModule
 import com.nexaforge.studio.engine.core.RestrictionProfileId
 import com.nexaforge.studio.engine.core.RuleScope
+import com.nexaforge.studio.engine.restrictions.AdminRestrictionReport
 import com.nexaforge.studio.ui.components.NexaScreenScaffold
 import com.nexaforge.studio.ui.components.SecondaryMenuAction
 import com.nexaforge.studio.ui.components.TaskStatusStrip
@@ -107,6 +109,10 @@ fun CustomizationScreen(
     onCancelRestrictionsAuth: () -> Unit = {},
     onAuthenticateRestrictions: (String, String) -> Boolean = { _, _ -> false },
     onLockRestrictionsSession: (String) -> Unit = {},
+    onMarkAdminReportResolved: (String, String) -> Unit = { _, _ -> },
+    onDeleteAdminReport: (String) -> Unit = {},
+    onClearResolvedAdminReports: () -> Unit = {},
+    onRefreshAdminReports: () -> Unit = {},
     onNavigateBack: () -> Unit
 ) {
     var fallbackActiveTab by rememberSaveable { mutableStateOf(uiState.activeTab) }
@@ -685,10 +691,7 @@ fun CustomizationScreen(
                         ) {
                             listOf(
                                 CustomizationViewModel.MODULE_1_GENERATION_PATH to "Módulo 1 (Geração)",
-                                CustomizationViewModel.MODULE_2_MASK_PATH to "Módulo 2 (Máscaras)",
-                                "app/src/main/java/com/nexaforge/studio/engine/core/MotorCentralGeracaoEdicao.kt" to "MotorCentral (Kotlin)",
-                                "rules/nexaforge_rules.json" to "nexaforge_rules.json",
-                                "rules/safeguards_core.json" to "safeguards_core.json"
+                                CustomizationViewModel.MODULE_2_MASK_PATH to "Módulo 2 (Máscaras)"
                             ).forEach { (path, label) ->
                                 FilterChip(
                                     selected = uiState.centralRestrictionsPath == path &&
@@ -1061,49 +1064,21 @@ fun CustomizationScreen(
                         }
                     }
 
-                    OutlinedCard(modifier = Modifier.fillMaxWidth()) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(Icons.Outlined.Lock, contentDescription = null)
-                                Text("Salvaguardas legais e de integridade (não removíveis)", style = MaterialTheme.typography.titleMedium)
-                            }
-                            rSnap.immutableSafeguards.forEach { safeguard ->
-                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text("• ${safeguard.title} (${safeguard.scope.label})", style = MaterialTheme.typography.labelLarge)
-                                    Text(
-                                        text = "${safeguard.description} ${safeguard.nonRemovableReason}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    OutlinedCard(modifier = Modifier.fillMaxWidth()) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text("Filtros internos de modelos de terceiros (somente leitura)", style = MaterialTheme.typography.titleMedium)
-                            rSnap.thirdPartyFilters.forEach { info ->
-                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text("${info.componentName} — ${info.licenseName}", style = MaterialTheme.typography.labelLarge)
-                                    Text(
-                                        text = info.behaviorSummary,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    AdminReportsControlSection(
+                        reports = uiState.adminRestrictionReports,
+                        isUnlocked = isRestrictionsUnlocked,
+                        formatter = fmt,
+                        onRequestUnlock = {
+                            onRequestRestrictionsEditAccess("Área de Relatórios do Admin")
+                        },
+                        onCopyReport = { reportText ->
+                            clipboard.setText(AnnotatedString(reportText))
+                        },
+                        onMarkResolved = onMarkAdminReportResolved,
+                        onDeleteReport = onDeleteAdminReport,
+                        onClearResolved = onClearResolvedAdminReports,
+                        onRefresh = onRefreshAdminReports
+                    )
 
                     OutlinedCard(modifier = Modifier.fillMaxWidth()) {
                         Column(
@@ -1630,6 +1605,198 @@ private fun RestrictionModuleControlCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = if (validationReport.passed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AdminReportsControlSection(
+    reports: List<AdminRestrictionReport>,
+    isUnlocked: Boolean,
+    formatter: SimpleDateFormat,
+    onRequestUnlock: () -> Unit,
+    onCopyReport: (String) -> Unit,
+    onMarkResolved: (String, String) -> Unit,
+    onDeleteReport: (String) -> Unit,
+    onClearResolved: () -> Unit,
+    onRefresh: () -> Unit
+) {
+    val pendingCount = reports.count { !it.resolved }
+    OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Área de Relatórios do Admin (Falhas pós-geração)",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Text(
+                text = "Pendentes: $pendingCount • Total registrado: ${reports.size}. Quando o Módulo 1 ou Módulo 2 falhar, a geração prossegue e o relatório é gravado aqui para análise e correção do administrador.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            if (!isUnlocked) {
+                Button(
+                    onClick = onRequestUnlock,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Login administrativo p/ inspecionar relatórios")
+                }
+            } else {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(onClick = onRefresh) {
+                        Text("Atualizar relatórios")
+                    }
+                    OutlinedButton(
+                        onClick = onClearResolved,
+                        enabled = reports.any { it.resolved }
+                    ) {
+                        Text("Limpar corrigidos")
+                    }
+                }
+
+                if (reports.isEmpty()) {
+                    Text(
+                        text = "Nenhuma falha registrada nos Módulos 1 ou 2 até o momento.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    reports.forEach { report ->
+                        key(report.reportId) {
+                            var resolutionNote by remember(report.reportId, report.resolvedNote) {
+                                mutableStateOf(report.resolvedNote.orEmpty())
+                            }
+                            var showStack by rememberSaveable(report.reportId) { mutableStateOf(false) }
+                            val statusBadge = if (report.resolved) "CORRIGIDO" else "PENDENTE"
+                            val outcomeBadge = if (report.generationSucceeded) "Gerada" else "Falhou na inferência"
+
+                            OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "${formatter.format(Date(report.createdAtMillis))} • $statusBadge",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = if (report.resolved) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                                        )
+                                        Text(
+                                            text = "${report.generationMode} • $outcomeBadge",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Text(
+                                        text = "Módulo(s): ${report.failedModules.joinToString(", ").ifBlank { "Módulo 1 / Módulo 2" }}",
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    Text(
+                                        text = "Etapa: ${report.stage} • Modelo: ${report.modelId}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    if (!report.outputImagePath.isNullOrBlank()) {
+                                        Text(
+                                            text = "Saída: ${report.outputImagePath}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    }
+                                    report.moduleFailures.forEach { detail ->
+                                        Text(
+                                            text = "• [${detail.moduleName}] ${detail.checkTitle} (${detail.checkId}): ${detail.errorMessage}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                        if (showStack && detail.stackTraceSnippet.isNotBlank()) {
+                                            Text(
+                                                text = detail.stackTraceSnippet,
+                                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                    if (report.summaryText.isNotBlank()) {
+                                        Text(
+                                            text = report.summaryText,
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
+                                    if (!report.resolved) {
+                                        OutlinedTextField(
+                                            value = resolutionNote,
+                                            onValueChange = { resolutionNote = it },
+                                            label = { Text("Nota de correção (opcional)") },
+                                            singleLine = true,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    } else if (!report.resolvedNote.isNullOrBlank()) {
+                                        Text(
+                                            text = "Nota admin: ${report.resolvedNote}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        OutlinedButton(onClick = { showStack = !showStack }) {
+                                            Text(if (showStack) "Ocultar stack" else "Ver stack")
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                val fullText = buildString {
+                                                    appendLine("Relatório: ${report.reportId} ($statusBadge)")
+                                                    appendLine("Data: ${formatter.format(Date(report.createdAtMillis))}")
+                                                    appendLine("Módulos: ${report.failedModules.joinToString(", ")}")
+                                                    appendLine("Modo/Etapa/Modelo: ${report.generationMode} | ${report.stage} | ${report.modelId}")
+                                                    report.moduleFailures.forEach { d ->
+                                                        appendLine("- ${d.moduleName} / ${d.checkTitle} (${d.checkId}): ${d.errorMessage}")
+                                                        if (d.stackTraceSnippet.isNotBlank()) {
+                                                            appendLine(d.stackTraceSnippet)
+                                                        }
+                                                    }
+                                                    if (report.summaryText.isNotBlank()) {
+                                                        appendLine(report.summaryText)
+                                                    }
+                                                }.trim()
+                                                onCopyReport(fullText)
+                                            }
+                                        ) {
+                                            Text("Copiar relatório")
+                                        }
+                                        if (!report.resolved) {
+                                            Button(
+                                                onClick = { onMarkResolved(report.reportId, resolutionNote) }
+                                            ) {
+                                                Text("Marcar corrigido")
+                                            }
+                                        }
+                                        OutlinedButton(
+                                            onClick = { onDeleteReport(report.reportId) }
+                                        ) {
+                                            Text("Excluir")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

@@ -40,13 +40,6 @@ object CodeChangeValidator {
             errors += "Referência direta a diretórios/URIs de fotos pessoais bloqueada no código/patch."
         }
 
-        if (entry.relativePath == "rules/safeguards_core.json") {
-            validateCoreSafeguards(candidateContent, errors)
-        }
-        if (entry.relativePath == "rules/nexaforge_rules.json") {
-            validateWorkspaceRules(candidateContent, errors)
-        }
-
         when (entry.language) {
             SourceLanguage.KOTLIN -> {
                 validateBalancedDelimiters(candidateContent, "Kotlin", errors)
@@ -220,58 +213,6 @@ object CodeChangeValidator {
             }
         }
         return symbols.take(24)
-    }
-
-    private fun validateCoreSafeguards(content: String, errors: MutableList<String>) {
-        val parsed = runCatching { JSONObject(content) }.getOrNull()
-        if (parsed == null) {
-            errors += "safeguards_core.json deve ser um objeto JSON válido."
-            return
-        }
-        if (parsed.optBoolean("legalSafeguardsEditable", true)) {
-            errors += "legalSafeguardsEditable não pode ser alterado para true."
-        }
-        val list = parsed.optJSONArray("immutableSafeguards")
-        if (list == null || list.length() < 4) {
-            errors += "Lista immutableSafeguards não pode ser esvaziada ou reduzida."
-        }
-    }
-
-    private fun validateWorkspaceRules(content: String, errors: MutableList<String>) {
-        val parsed = runCatching { JSONObject(content) }.getOrNull()
-        if (parsed == null) {
-            errors += "rules/nexaforge_rules.json deve ser um objeto JSON válido."
-            return
-        }
-        val activeProfile = parsed.optString("activeProfile").trim()
-        val allowedProfiles = setOf(
-            "familiar",
-            "cinematografico",
-            "cinematográfico",
-            "documentario",
-            "documentário",
-            "personalizado"
-        )
-        if (activeProfile.lowercase() !in allowedProfiles) {
-            errors += "activeProfile inválido em nexaforge_rules.json: '$activeProfile'. Use Familiar, Cinematográfico, Documentário ou Personalizado."
-        }
-        if (parsed.optInt("version", 0) < 1) {
-            errors += "Campo 'version' em nexaforge_rules.json deve ser >= 1."
-        }
-        val editable = parsed.optJSONObject("editableRules")
-        if (editable == null) {
-            errors += "Objeto 'editableRules' obrigatório em nexaforge_rules.json."
-            return
-        }
-        listOf(
-            "preserveLockedRegions",
-            "requireExifOrientationFix",
-            "excludePersonalPhotosFromCodeExports"
-        ).forEach { key ->
-            if (!editable.has(key) || editable.opt(key) !is Boolean) {
-                errors += "Chave booleana '$key' obrigatória em editableRules."
-            }
-        }
     }
 
     private fun validateJson(content: String, errors: MutableList<String>) {

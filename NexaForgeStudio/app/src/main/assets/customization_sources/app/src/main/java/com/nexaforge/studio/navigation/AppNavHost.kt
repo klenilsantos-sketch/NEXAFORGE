@@ -494,6 +494,10 @@ fun AppNavHost(
                     onCancelRestrictionsAuth = customizationViewModel::cancelRestrictionsAuthentication,
                     onAuthenticateRestrictions = customizationViewModel::authenticateRestrictionsAccess,
                     onLockRestrictionsSession = customizationViewModel::lockRestrictionsEditSession,
+                    onMarkAdminReportResolved = customizationViewModel::markAdminReportResolved,
+                    onDeleteAdminReport = customizationViewModel::deleteAdminReport,
+                    onClearResolvedAdminReports = customizationViewModel::clearResolvedAdminReports,
+                    onRefreshAdminReports = customizationViewModel::refreshAdminReports,
                     onNavigateBack = { navController.popBackStack() }
                 )
             }

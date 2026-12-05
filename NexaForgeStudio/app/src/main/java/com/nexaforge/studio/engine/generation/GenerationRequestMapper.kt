@@ -2,24 +2,15 @@ package com.nexaforge.studio.engine.generation
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Color
 import android.graphics.Matrix
 import android.util.Base64
 import androidx.exifinterface.media.ExifInterface
-import com.nexaforge.studio.core.diagnostics.AppDiagnosticsCenter
-import com.nexaforge.studio.core.diagnostics.DiagnosticSeverity
 import com.nexaforge.studio.domain.model.GenerationMode
 import com.nexaforge.studio.domain.model.GenerationRequest
 import com.nexaforge.studio.domain.model.PreservedVsEditedComparison
 import com.nexaforge.studio.domain.model.RegionMask
 import com.nexaforge.studio.domain.model.SelectionPackage
-import com.nexaforge.studio.engine.core.RestrictionProfileId
-import com.nexaforge.studio.engine.core.RestrictionProfileState
-import com.nexaforge.studio.engine.core.WorkspaceRulesPolicy
-import com.nexaforge.studio.engine.restrictions.MaskRestrictionStage
-import com.nexaforge.studio.engine.restrictions.MaskRestrictionsEngine
 import com.nexaforge.studio.engine.segmentation.BitmapMaskCodec
-import kotlinx.coroutines.CancellationException
 import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlin.math.abs
@@ -43,19 +34,11 @@ data class MappedGenerationPayload(
 )
 
 /**
- * Mapeia projeto, imagem original, máscaras aprovadas e parâmetros para `GenerationRequest`
- * compatível com o backend MNN/LocalDream (Manual 2 Seções 3, 11 e 15).
- *
- * Regras:
- * - Se `selection != null`, exige `selection.approved == true`.
- * - Para `IMG2IMG`, codifica a imagem base normalizada (EXIF + escala exata múltiplos de 8) em PNG Base64.
- * - Para `INPAINT`, combina apenas regiões alvo não bloqueadas e zera regiões `locked`
- *   em bitmap RGB opaco em escala de cinza (branco = editar, preto = preservar),
- *   compatível com `RequestParser.hpp`.
+ * Mapeia projeto, imagem original, máscaras e parâmetros para `GenerationRequest`
+ * compatível com o backend MNN/LocalDream, sem realizar verificações paralelas
+ * de restrição (concentradas exclusivamente nos Módulos 1 e 2 no Motor Central).
  */
-class GenerationRequestMapper(
-    private val maskRestrictionsEngine: MaskRestrictionsEngine = MaskRestrictionsEngine()
-) {
+class GenerationRequestMapper {
 
     fun map(
         projectId: String,
@@ -74,57 +57,8 @@ class GenerationRequestMapper(
         seed: Long,
         scheduler: String,
         denoiseStrength: Float,
-        maxCpuEdgePx: Int = 512,
-        activeProfile: RestrictionProfileState? = null,
-        workspacePolicy: WorkspaceRulesPolicy? = null
+        maxCpuEdgePx: Int = 512
     ): MappedGenerationPayload {
-        if (selection != null || mode == GenerationMode.INPAINT) {
-            val resolvedProfile = activeProfile ?: RestrictionProfileState(
-                profileId = RestrictionProfileId.FAMILIAR,
-                rules = emptyList()
-            )
-            val resolvedPolicy = workspacePolicy ?: WorkspaceRulesPolicy(
-                activeProfileId = resolvedProfile.profileId,
-                requireExifOrientationFix = false
-            )
-            val maskEval = try {
-                maskRestrictionsEngine.evaluate(
-                    stage = MaskRestrictionStage.PRE_INPAINT_OR_GENERATION,
-                    mode = mode,
-                    selection = selection,
-                    originalImagePath = inputImagePath ?: selection?.originalImagePath,
-                    promptPositive = promptPositive,
-                    promptNegative = promptNegative,
-                    targetRegionIds = targetRegionIds,
-                    activeProfile = resolvedProfile,
-                    workspacePolicy = resolvedPolicy,
-                    requireFilesOnDisk = selection?.masks?.isNotEmpty() == true,
-                    hasPreEncodedMask = false,
-                    requireApprovalSeal = (selection?.approvalSealSha256?.isNotBlank() == true)
-                )
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                AppDiagnosticsCenter.reportError(
-                    title = "Falha interna no Motor de Máscaras (RequestMapper)",
-                    whereHappened = "GenerationRequestMapper.map -> MaskRestrictionsEngine.evaluate",
-                    moment = "Mapeamento pré-inferência para modo ${mode.wireValue}",
-                    whatCaused = t.message ?: t.javaClass.simpleName,
-                    triggeringCall = "GenerationRequestMapper.map(mode=${mode.wireValue}, projectId=$projectId)",
-                    throwable = t,
-                    whyOverride = "O módulo de máscaras falhou ao executar e foi registrado no relatório sem bloquear o mapeamento.",
-                    severity = DiagnosticSeverity.ERROR,
-                    showPopup = false
-                )
-                null
-            }
-            if (maskEval != null) {
-                require(maskEval.allowed) {
-                    maskEval.blockingReason ?: "Seleção ou máscara recusada pelo Motor de Máscaras (Módulo 2)."
-                }
-            }
-        }
-
         val alignedWidth = ((width.coerceIn(128, maxCpuEdgePx)) / 8) * 8
         val alignedHeight = ((height.coerceIn(128, maxCpuEdgePx)) / 8) * 8
 
@@ -145,24 +79,24 @@ class GenerationRequestMapper(
                 scheduler = scheduler,
                 denoiseStrength = denoiseStrength
             )
-            req.validate(maxCpuEdgePx)?.let { throw IllegalArgumentException(it) }
             return MappedGenerationPayload(request = req)
         }
 
         val resolvedImagePath = inputImagePath?.takeIf { it.isNotBlank() }
             ?: selection?.originalImagePath?.takeIf { it.isNotBlank() }
-            ?: throw IllegalArgumentException("Modo ${mode.wireValue} exige uma imagem base válida.")
 
-        val baseFile = File(resolvedImagePath)
-        require(baseFile.isFile && baseFile.length() > 0L) {
-            "Imagem base não encontrada: $resolvedImagePath"
+        val baseFile = resolvedImagePath?.let { File(it) }?.takeIf { it.isFile && it.length() > 0L }
+        val scaledBase: Bitmap? = if (baseFile != null) {
+            runCatching {
+                val orientedBase = decodeOrientedBitmap(baseFile, maxEdge = max(alignedWidth, alignedHeight) * 2)
+                val scaled = scaleBitmapExact(orientedBase, alignedWidth, alignedHeight)
+                if (scaled !== orientedBase) orientedBase.recycle()
+                scaled
+            }.getOrNull()
+        } else {
+            null
         }
-
-        val orientedBase = decodeOrientedBitmap(baseFile, maxEdge = max(alignedWidth, alignedHeight) * 2)
-        val scaledBase = scaleBitmapExact(orientedBase, alignedWidth, alignedHeight)
-        if (scaledBase !== orientedBase) orientedBase.recycle()
-
-        val imageBase64 = bitmapToPngBase64(scaledBase)
+        val imageBase64 = if (scaledBase != null) bitmapToPngBase64(scaledBase) else ""
 
         if (mode == GenerationMode.IMG2IMG) {
             val req = GenerationRequest(
@@ -183,34 +117,49 @@ class GenerationRequestMapper(
                 scheduler = scheduler,
                 denoiseStrength = denoiseStrength
             )
-            req.validate(maxCpuEdgePx)?.let {
-                scaledBase.recycle()
-                throw IllegalArgumentException(it)
-            }
             return MappedGenerationPayload(
                 request = req,
                 basePreviewBitmap = scaledBase
             )
         }
 
-        // Modo INPAINT: exige seleção aprovada com máscaras alinhadas
-        val approvedSelection = requireNotNull(selection) {
-            "Modo inpaint exige uma seleção aprovada."
-        }
-        require(approvedSelection.masks.isNotEmpty()) {
-            "Nenhuma máscara disponível na seleção para inpaint."
+        val currentSelection = selection
+        if (currentSelection == null || currentSelection.masks.isEmpty()) {
+            val req = GenerationRequest(
+                projectId = projectId,
+                modelId = modelId,
+                mode = GenerationMode.INPAINT,
+                promptPositive = promptPositive,
+                promptNegative = promptNegative,
+                weightedSegments = weightedSegments,
+                inputImagePath = resolvedImagePath,
+                inputImageBase64 = imageBase64,
+                maskBase64 = "",
+                selection = currentSelection,
+                width = alignedWidth,
+                height = alignedHeight,
+                steps = steps,
+                cfg = cfg,
+                seed = seed,
+                scheduler = scheduler,
+                denoiseStrength = denoiseStrength
+            )
+            return MappedGenerationPayload(
+                request = req,
+                basePreviewBitmap = scaledBase
+            )
         }
 
         val effectiveTargets = if (targetRegionIds.isEmpty()) {
-            approvedSelection.masks.filter { !it.locked && it.editable }.map { it.regionId }.toSet()
+            currentSelection.masks.filter { !it.locked && it.editable }.map { it.regionId }.toSet()
         } else {
             targetRegionIds
         }
 
-        val lockedCount = approvedSelection.masks.count { it.locked }
+        val lockedCount = currentSelection.masks.count { it.locked }
         val layers = mutableListOf<AlphaLayer>()
 
-        approvedSelection.masks.forEach { region ->
+        currentSelection.masks.forEach { region ->
             val includeAsEdit = !region.locked && region.regionId in effectiveTargets
             if (includeAsEdit || region.locked) {
                 val alpha = loadScaledRegionAlpha(region, alignedWidth, alignedHeight)
@@ -229,18 +178,18 @@ class GenerationRequestMapper(
             height = alignedHeight
         )
         val editedPixels = combinedAlpha.count { it >= 128 }
-        require(editedPixels > 0) {
-            "A máscara combinada de inpaint está vazia após respeitar regiões bloqueadas."
+        val (maskBitmap, maskBase64) = if (editedPixels > 0) {
+            val grayscalePixels = buildGrayscaleMaskArgbPixels(combinedAlpha)
+            val bmp = Bitmap.createBitmap(
+                grayscalePixels,
+                alignedWidth,
+                alignedHeight,
+                Bitmap.Config.ARGB_8888
+            )
+            bmp to bitmapToPngBase64(bmp)
+        } else {
+            null to ""
         }
-
-        val grayscalePixels = buildGrayscaleMaskArgbPixels(combinedAlpha)
-        val maskBitmap = Bitmap.createBitmap(
-            grayscalePixels,
-            alignedWidth,
-            alignedHeight,
-            Bitmap.Config.ARGB_8888
-        )
-        val maskBase64 = bitmapToPngBase64(maskBitmap)
         val coverage = editedPixels.toFloat() / (alignedWidth * alignedHeight).coerceAtLeast(1)
 
         val req = GenerationRequest(
@@ -253,7 +202,7 @@ class GenerationRequestMapper(
             inputImagePath = resolvedImagePath,
             inputImageBase64 = imageBase64,
             maskBase64 = maskBase64,
-            selection = approvedSelection,
+            selection = currentSelection,
             width = alignedWidth,
             height = alignedHeight,
             steps = steps,
@@ -262,17 +211,12 @@ class GenerationRequestMapper(
             scheduler = scheduler,
             denoiseStrength = denoiseStrength
         )
-        req.validate(maxCpuEdgePx)?.let {
-            scaledBase.recycle()
-            maskBitmap.recycle()
-            throw IllegalArgumentException(it)
-        }
 
         return MappedGenerationPayload(
             request = req,
             basePreviewBitmap = scaledBase,
             maskPreviewBitmap = maskBitmap,
-            combinedMaskAlpha = combinedAlpha,
+            combinedMaskAlpha = combinedAlpha.takeIf { editedPixels > 0 },
             maskWidth = alignedWidth,
             maskHeight = alignedHeight,
             maskCoverageFraction = coverage,

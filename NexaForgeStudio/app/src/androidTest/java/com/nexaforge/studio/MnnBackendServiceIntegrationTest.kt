@@ -17,6 +17,7 @@ import com.nexaforge.studio.domain.model.GenerationWireFormat
 import com.nexaforge.studio.domain.model.RegionCategory
 import com.nexaforge.studio.domain.model.RegionMask
 import com.nexaforge.studio.domain.model.SelectionPackage
+import com.nexaforge.studio.engine.core.MotorCentralGeracaoEdicao
 import com.nexaforge.studio.engine.generation.GenerationRequestMapper
 import com.nexaforge.studio.engine.generation.MnnGenerationAdapter
 import com.nexaforge.studio.engine.generation.MnnModelStore
@@ -227,32 +228,36 @@ class MnnBackendServiceIntegrationTest {
                 engineSummary = "Teste Etapa 8"
             )
 
-            // 1. Seleção não aprovada DEVE bloquear mapper e adapter
-            var blockedMapper = false
-            try {
-                mapper.map(
-                    projectId = "proj_etapa8",
-                    modelId = "txt-only",
-                    mode = GenerationMode.INPAINT,
-                    promptPositive = "red jacket",
-                    promptNegative = "",
-                    inputImagePath = baseFile.absolutePath,
-                    selection = unapprovedSelection,
-                    width = 128,
-                    height = 128,
-                    steps = 4,
-                    cfg = 7.0f,
-                    seed = 42L,
-                    scheduler = "dpm",
-                    denoiseStrength = 0.6f
-                )
-            } catch (_: IllegalArgumentException) {
-                blockedMapper = true
-            }
-            assertTrue("Seleção não aprovada deve ser bloqueada antes do inpaint", blockedMapper)
+            // 1. Mapper puro não realiza verificação paralela; o bloqueio ocorre exclusivamente via Módulo 2 no Motor Central
+            val unapprovedMapped = mapper.map(
+                projectId = "proj_etapa8",
+                modelId = "txt-only",
+                mode = GenerationMode.INPAINT,
+                promptPositive = "red jacket",
+                promptNegative = "",
+                inputImagePath = baseFile.absolutePath,
+                selection = unapprovedSelection,
+                width = 128,
+                height = 128,
+                steps = 4,
+                cfg = 7.0f,
+                seed = 42L,
+                scheduler = "dpm",
+                denoiseStrength = 0.6f
+            )
+            val motorCentral = MotorCentralGeracaoEdicao(
+                restrictionsRootDir = File(tempDir, "restrictions_central"),
+                generator = adapter,
+                modelStore = modelStore,
+                requestMapper = mapper,
+                privateImageStorage = storage
+            )
+            val blockedResult = motorCentral.executeGeneration(unapprovedMapped.request)
+            assertFalse("Seleção não aprovada deve ser bloqueada pelo Módulo 2 no Motor Central", blockedResult.success)
+            assertTrue("Nenhuma chamada HTTP /generate pode ocorrer quando bloqueada", capturedRequestBodies.isEmpty())
 
             // 2. Com seleção aprovada, mapper produz INPAINT válido preservando região bloqueada
-            val approvedSelection = unapprovedSelection.copy(approved = true)
+            val approvedSelection = unapprovedSelection.withSafeApproval(includeDiskFileHashes = false)
             val mappedInpaint = mapper.map(
                 projectId = "proj_etapa8",
                 modelId = "txt-only",

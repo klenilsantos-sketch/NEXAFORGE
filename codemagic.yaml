@@ -1,0 +1,61 @@
+workflows:
+  nexaforge-android:
+    name: NexaForge Studio - Android APK
+    max_build_duration: 120
+    instance_type: linux_x2
+
+    environment:
+      vars:
+        ANDROID_NDK_VERSION: "27.0.12077973"
+        ANDROID_CMAKE_VERSION: "3.22.1"
+        ANDROID_COMPILE_SDK: "35"
+        ANDROID_BUILD_TOOLS: "35.0.0"
+        NEXAFORGE_REQUIRE_SD_CORE: "ON"
+
+    scripts:
+      - name: Preparar Android SDK e dependências
+        script: |
+          set -e
+          yes | sdkmanager --licenses
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.0.12077973" \
+            "cmake;3.22.1"
+
+      - name: Preparar projeto Android
+        script: |
+          set -e
+          cd NexaForgeStudio
+          chmod +x gradlew
+          chmod +x scripts/fetch_native_deps.sh
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
+
+      - name: Preparar bibliotecas nativas
+        script: |
+          set -e
+          cd NexaForgeStudio
+          rustup target add aarch64-linux-android
+          ./scripts/fetch_native_deps.sh
+
+      - name: Compilar APK Android
+        script: |
+          set -e
+          cd NexaForgeStudio
+          ./gradlew --no-daemon clean assembleDebug
+
+      - name: Verificar APK gerado
+        script: |
+          set -e
+          APK="NexaForgeStudio/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK" ]; then
+            echo "ERRO: APK não encontrado."
+            exit 1
+          fi
+          ls -lh "$APK"
+          echo "APK encontrado com sucesso."
+
+    artifacts:
+      - NexaForgeStudio/app/build/outputs/apk/debug/*.apk
+      - NexaForgeStudio/app/build/outputs/mapping/**/*.txt

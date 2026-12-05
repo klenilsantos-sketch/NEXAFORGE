@@ -44,7 +44,11 @@ android {
             externalNativeBuild {
                 cmake {
                     cppFlags += listOf("-std=c++17", "-fexceptions", "-frtti")
-                    arguments += listOf("-DNEXAFORGE_REQUIRE_SD_CORE=ON")
+                    arguments += listOf(
+                        "-DNEXAFORGE_REQUIRE_SD_CORE=ON",
+                        "-DANDROID_STL=c++_static",
+                        "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
+                    )
                 }
             }
         }
@@ -322,6 +326,8 @@ val syncCustomizationSourcesAsset by tasks.registering {
         "app/src/main/res/values/strings.xml",
         "app/src/main/res/values/themes.xml"
     )
+    inputs.files(pathsToSync.map { File(repoRoot, it) }.filter { it.isFile })
+    outputs.dir(assetsOutDir)
     doLast {
         pathsToSync.forEach { rel ->
             val src = File(repoRoot, rel)

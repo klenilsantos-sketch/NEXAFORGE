@@ -51,7 +51,20 @@ jobs:
           echo "CC_aarch64_linux_android=$TOOLCHAIN_BIN/aarch64-linux-android28-clang" >> "$GITHUB_ENV"
           echo "CXX_aarch64_linux_android=$TOOLCHAIN_BIN/aarch64-linux-android28-clang++" >> "$GITHUB_ENV"
           echo "AR_aarch64_linux_android=$TOOLCHAIN_BIN/llvm-ar" >> "$GITHUB_ENV"
+          echo "RANLIB_aarch64_linux_android=$TOOLCHAIN_BIN/llvm-ranlib" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_AR=$TOOLCHAIN_BIN/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TOOLCHAIN_BIN/aarch64-linux-android28-clang" >> "$GITHUB_ENV"
+
+      - name: Cache de crates Rust (Cargo)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('NexaForgeStudio/scripts/fetch_native_deps.sh') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
       - name: Baixar dependências nativas C++
         run: |
@@ -73,18 +86,18 @@ jobs:
             -Dorg.gradle.workers.max=4 \
             "-Dorg.gradle.jvmargs=-Xmx3072m -XX:MaxMetaspaceSize=768m -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8" \
             "-Dkotlin.daemon.jvmargs=-Xmx1536m -XX:MaxMetaspaceSize=512m" \
-            --continue --console=plain 2>&1 | tee build.log
+            --continue --stacktrace --console=plain 2>&1 | tee build.log
 
       - name: Resumir erros de compilação em caso de falha
         if: failure()
         run: |
           {
-            echo "## Erros de compilação (primeiras 60 linhas)"
+            echo "## Erros de compilação (primeiras 80 linhas)"
             echo '```text'
             if [ -f build.log ]; then
-              grep -E '^(e: |.*error:)' build.log \
+              grep -E '^(e: |.*error:|.*error\[E|CMake Error|FAILURE:|\* What went wrong:|Execution failed for task)' build.log \
                 | sed -E "s|(file://)?${GITHUB_WORKSPACE}/NexaForgeStudio/||g; s|(file://)?${GITHUB_WORKSPACE}/||g; s|/home/runner/work/[^/]+/[^/]+/NexaForgeStudio/||g" \
-                | head -n 60 || true
+                | head -n 80 || true
             else
               echo "build.log não encontrado."
             fi
@@ -117,6 +130,8 @@ jobs:
           readelf -d "$TMP_SO_DIR/libstable_diffusion_core.so" | grep -q "libstable_diffusion_core.so"
           readelf --dyn-syms -W "$TMP_SO_DIR/libstable_diffusion_core.so" | grep -q "Java_com_nexaforge_studio_service_ImageBackendService_nativeStartBackend"
           rm -rf "$TMP_SO_DIR"
+          python3 scripts/verify_arm64_elf.py --apk "$APK_FILE"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK_FILE"
 
       - name: Disponibilizar APK nos Artifacts
         uses: actions/upload-artifact@v7

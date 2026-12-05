@@ -50,6 +50,7 @@ import com.nexaforge.studio.engine.orchestration.Ia2Decision
 import com.nexaforge.studio.domain.model.BackendRuntimeState
 import com.nexaforge.studio.domain.model.GenerationMode
 import com.nexaforge.studio.domain.model.QualityProfilePreset
+import com.nexaforge.studio.domain.model.SelectableAiProfile
 import com.nexaforge.studio.ui.components.EmptyStageTwoBody
 import com.nexaforge.studio.ui.components.NexaScreenScaffold
 import com.nexaforge.studio.ui.components.SecondaryMenuAction
@@ -65,6 +66,7 @@ fun GenerationScreen(
     onPromptNegativeChange: (String) -> Unit,
     onSelectMode: (GenerationMode) -> Unit,
     onSelectModel: (String) -> Unit,
+    onSelectAiProfile: (SelectableAiProfile) -> Unit = {},
     onDownloadModel: (DownloadableModelSpec) -> Unit,
     onSelectQualityProfile: (QualityProfilePreset) -> Unit,
     onSelectResolution: (Int) -> Unit,
@@ -419,6 +421,55 @@ fun GenerationScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text("Editar pesos por trecho no Prompt Studio")
+            }
+
+            OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text(
+                        text = "Escolha qual das 6 IAs vai gerar ou editar a imagem",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "2 Realistas • 2 Imagem 3D CGI • 2 Base CPU (sem censura interna nos modelos; restrições apenas nos Módulos 1 e 2)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    uiState.availableAiProfiles.forEach { profile ->
+                        val selected = uiState.selectedAiProfileId == profile.id
+                        OutlinedCard(
+                            onClick = { onSelectAiProfile(profile) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = profile.name,
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = { onSelectAiProfile(profile) },
+                                        label = { Text(profile.definition) }
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = profile.shortDescription,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             if (showAdvancedParams) {

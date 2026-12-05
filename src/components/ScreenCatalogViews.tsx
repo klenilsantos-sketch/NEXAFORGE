@@ -47,9 +47,13 @@ import {
   rotateDataUrl90,
 } from './imageProcessingWeb';
 import {
+  ConcreteAiEngineId,
+  downloadInferenceEngineWeights,
   evaluateMaskStageExclusive,
   fetchLocalInferenceStatus,
+  InferenceEngineId,
   LocalInferenceStatus,
+  REGISTERED_AI_ENGINES,
   runLocalAiImageGeneration,
   runLocalIa1Segmentation,
   runLocalIa2MaskRefinement,
@@ -1561,6 +1565,8 @@ interface GenerationViewProps extends CommonViewProps {
   extraPanelFlag?: boolean;
   onPositivePromptChange: (val: string) => void;
   onNegativePromptChange: (val: string) => void;
+  onAttachImage?: (img: ImportedEditorImage) => void;
+  onClearImage?: () => void;
   onGenerationCompleted: (entry: GenerationHistoryEntry, applyToEditor?: boolean) => void;
 }
 
@@ -1578,14 +1584,18 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
   extraPanelFlag,
   onPositivePromptChange,
   onNegativePromptChange,
+  onAttachImage,
+  onClearImage,
   onGenerationCompleted,
   onNavigate,
   onActionNotice,
 }) => {
+  const attachInputRef = useRef<HTMLInputElement | null>(null);
   const [mode, setMode] = useState<'INPAINT' | 'IMG2IMG' | 'TXT2IMG'>(
     paintedMaskDataUrl ? 'INPAINT' : importedImage ? 'IMG2IMG' : 'TXT2IMG'
   );
-  const [engineChoice, setEngineChoice] = useState<'auto' | 'lama_inpaint' | 'lcm_tiny_sd'>('auto');
+  const [engineChoice, setEngineChoice] = useState<InferenceEngineId>('auto');
+  const [downloadingEngineId, setDownloadingEngineId] = useState<ConcreteAiEngineId | null>(null);
   const [aspectRatio, setAspectRatio] = useState<'1:1' | '4:3' | '16:9' | '3:4'>('1:1');
   const [steps, setSteps] = useState(4);
   const [cfg, setCfg] = useState(6.5);
@@ -1598,7 +1608,7 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [progressFraction, setProgressFraction] = useState(0);
-  const [progressLabel, setProgressLabel] = useState('Motores ONNX locais prontos');
+  const [progressLabel, setProgressLabel] = useState('6 IAs ONNX em CPU prontas para uso');
 
   const [pass1Url, setPass1Url] = useState<string | null>(null);
   const [pass1EngineUsed, setPass1EngineUsed] = useState<string | undefined>(undefined);
@@ -1625,6 +1635,68 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
   useEffect(() => {
     loadEngineStatus();
   }, []);
+
+  const handleSelectEngine = (id: InferenceEngineId) => {
+    setEngineChoice(id);
+    if (id === 'auto') {
+      return;
+    }
+    const def = REGISTERED_AI_ENGINES.find((e) => e.id === id);
+    if (!def) return;
+    setSteps(Math.max(2, Math.min(8, def.recommendedSteps)));
+    setCfg(def.recommendedCfg);
+    setScheduler(
+      def.recommendedScheduler === 'euler'
+        ? 'euler_a'
+        : def.recommendedScheduler === 'ddim'
+          ? 'dpm++'
+          : 'lcm'
+    );
+    if (id === 'lama_inpaint' && mode === 'TXT2IMG' && importedImage) {
+      setMode(paintedMaskDataUrl ? 'INPAINT' : 'IMG2IMG');
+    }
+  };
+
+  const handleDirectAttachFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const imported = await importImageFileToCanvas(file);
+      onAttachImage?.(imported);
+      setMode('IMG2IMG');
+      setErrorBanner(null);
+      onActionNotice(
+        `Foto "${imported.fileName}" anexada (${imported.workingWidth}×${imported.workingHeight}). Escolha uma das 6 IAs abaixo para editar.`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Falha ao anexar imagem selecionada.';
+      setErrorBanner(msg);
+      onActionNotice(msg);
+    }
+  };
+
+  const handleDownloadDedicatedWeights = async (engineId: ConcreteAiEngineId) => {
+    if (downloadingEngineId) return;
+    setDownloadingEngineId(engineId);
+    setErrorBanner(null);
+    onActionNotice(`Iniciando download dos pesos ONNX dedicados para ${engineId}...`);
+    try {
+      const res = await downloadInferenceEngineWeights(engineId);
+      if (res.status) {
+        setInferenceStatus(res.status);
+      } else {
+        loadEngineStatus();
+      }
+      onActionNotice(res.message);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao baixar pesos ONNX.';
+      setErrorBanner(msg);
+      onActionNotice(msg);
+    } finally {
+      setDownloadingEngineId(null);
+    }
+  };
 
   const paramsOpen = extraPanelFlag || showParams;
   const targetLabels = regions.filter((r) => r.isTarget && !r.isLocked).map((r) => r.label);
@@ -1851,33 +1923,22 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
       />
 
       <div className="rounded-xl border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-[11px] text-emerald-900 dark:border-emerald-800/60 dark:bg-emerald-950/30 dark:text-emerald-200">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <span className="flex items-center gap-1.5 font-medium">
-            <Cpu className="h-3.5 w-3.5" />
-            Execução Neural ONNX CPU 100% Gratuita (Sequencial)
+            <Cpu className="h-3.5 w-3.5 shrink-0" />
+            6 IAs ONNX em CPU (Offline + Online • Zero censura interna nos modelos)
           </span>
           <button
             type="button"
             onClick={loadEngineStatus}
-            className="font-semibold underline"
+            className="shrink-0 font-semibold underline"
           >
             Reverificar pesos
           </button>
         </div>
-        {inferenceStatus && (
-          <div className="mt-1 space-y-0.5 text-[10px]">
-            {inferenceStatus.engines.map((eng) => (
-              <p key={eng.id} className={eng.available ? 'text-emerald-800 dark:text-emerald-300' : 'text-red-700 dark:text-red-300'}>
-                • {eng.name}: {eng.available ? 'Instalado e pronto' : `Ausente (${eng.missingFiles.join(', ')})`}
-              </p>
-            ))}
-            {inferenceStatus.segmentationEngines?.map((seg) => (
-              <p key={seg.id} className={seg.available ? 'text-emerald-800 dark:text-emerald-300' : 'text-amber-700 dark:text-amber-300'}>
-                • {seg.name}: {seg.available ? 'Instalado (neural ativo)' : 'Ausente (fallback heurístico CPU)'}
-              </p>
-            ))}
-          </div>
-        )}
+        <p className="mt-1 text-[10px] text-emerald-800 dark:text-emerald-300">
+          Restrições são aplicadas exclusivamente nos Módulos 1 e 2. Se um dos dois módulos falhar, o relatório vai para o admin e a imagem é entregue normalmente.
+        </p>
       </div>
 
       {errorBanner && (
@@ -1909,20 +1970,13 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
 
       {mode !== 'TXT2IMG' && !importedImage && (
         <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-          Importe uma foto da galeria/armazenamento antes de editar em {mode}.
-          <button
-            type="button"
-            onClick={() => onNavigate('image_editor')}
-            className="mt-2 block w-full rounded-lg bg-[#1A365D] py-1.5 font-medium text-white"
-          >
-            Importar imagem no Editor
-          </button>
+          Anexe uma imagem logo abaixo (ou importe no Editor) para editar em {mode}.
         </div>
       )}
 
       {mode === 'INPAINT' && importedImage && !hasEditableTarget && (
         <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-          <span>Pinte a máscara ou selecione uma região editável (não travada) antes de executar INPAINT.</span>
+          <span>Pinte a máscara ou selecione uma região editável antes de executar INPAINT (ou use IMG2IMG para remoção automática pelo prompt).</span>
           <button
             type="button"
             onClick={() => onNavigate('selection')}
@@ -1952,10 +2006,11 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
         </div>
       )}
 
+      {/* Passo 1: Prompt positivo e negativo */}
       <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex items-center justify-between">
           <label className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-            Prompt positivo e negativo
+            1. Descreva o prompt de criação ou edição
           </label>
           <button
             type="button"
@@ -1969,16 +2024,16 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
           rows={2}
           value={positivePrompt}
           onChange={(e) => onPositivePromptChange(e.target.value)}
-          placeholder="Ex.: Apague o buque da mãos da moça na imagem."
+          placeholder="Ex.: Apague o buquê de flor das mãos da mulher • ou • Recrie minha foto como se eu tivesse 30 anos mantendo meus traços"
           className="w-full rounded-xl border border-slate-300 bg-white p-2 text-xs text-slate-900 focus:border-[#1A365D] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
         />
         <div className="flex flex-wrap gap-1">
           {[
-            'Apague o buque da mãos da moça na imagem.',
-            'vestido azul vibrante',
-            'cabelo loiro iluminado',
-            'fundo noturno neon',
-            'pintura a óleo',
+            'Apague o buquê de flor das mãos da mulher',
+            'Recrie como se eu tivesse 30 anos mantendo meus traços e estrutura',
+            'Retrato realista em luz natural de estúdio',
+            'Transformar em imagem 3D estilo filme de animação CGI',
+            'Render 3D PBR estilo Octane e Redshift',
           ].map((preset) => (
             <button
               key={preset}
@@ -1997,10 +2052,198 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
           placeholder="Prompt negativo (ex.: borrado, baixa resolução, artefatos, distorção)"
           className="w-full rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#1A365D] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
         />
+      </div>
+
+      {/* Passo 2: Anexo opcional de imagem diretamente na tela de geração */}
+      <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+              2. Imagem de referência para edição (opcional)
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Anexe uma foto para editar objetos (ex.: remover buquê) ou transformar estilo/idade preservando seus traços.
+            </p>
+          </div>
+          <input
+            ref={attachInputRef}
+            type="file"
+            accept="image/*"
+            onChange={(e) => void handleDirectAttachFile(e)}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => attachInputRef.current?.click()}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#1A365D] px-3 py-1.5 text-[11px] font-semibold text-white"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            {importedImage ? 'Trocar foto' : 'Anexar foto'}
+          </button>
+        </div>
+
+        {importedImage ? (
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 p-2 dark:border-slate-700 dark:bg-slate-950/60">
+            <div className="flex items-center gap-2.5">
+              <img
+                src={importedImage.dataUrl}
+                alt="Imagem anexada para edição"
+                className="h-12 w-12 rounded-md border border-slate-300 object-cover dark:border-slate-700"
+              />
+              <div className="text-[11px]">
+                <p className="font-semibold text-slate-800 dark:text-slate-100">
+                  {importedImage.fileName}
+                </p>
+                <p className="text-slate-500 dark:text-slate-400">
+                  {importedImage.workingWidth}×{importedImage.workingHeight}px •{' '}
+                  {paintedMaskDataUrl
+                    ? 'Com máscara pintada'
+                    : 'Sem máscara manual (edição direta pelo prompt)'}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => onNavigate('selection')}
+                className="rounded-md border border-slate-300 bg-white px-2 py-1 text-[10px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                Pintar máscara
+              </button>
+              {onClearImage && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClearImage();
+                    setMode('TXT2IMG');
+                  }}
+                  aria-label="Remover foto anexada"
+                  className="rounded-md border border-red-200 bg-red-50 p-1 text-red-700 dark:border-red-900 dark:bg-red-950/50 dark:text-red-300"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            Nenhuma foto anexada — a geração criará uma nova imagem a partir do zero (TXT2IMG).
+          </p>
+        )}
         <p className="text-[11px] text-slate-500 dark:text-slate-400">
           Alvos: {paintedMaskDataUrl ? 'Máscara pintada manualmente' : targetLabels.join(', ') || 'imagem inteira'} • Travadas:{' '}
           {lockedLabels.join(', ') || 'nenhuma'} • Perfil: {restrictionProfile.id}
         </p>
+      </div>
+
+      {/* Passo 3: Seleção visível das 6 IAs pré-instaladas com Nome, Definição e Descrição */}
+      <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+              3. Escolha qual das 6 IAs vai gerar ou editar a imagem
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              2 IAs Realistas • 2 IAs de Imagem 3D CGI • 2 IAs Base (Remoção + Difusão rápida CPU)
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => handleSelectEngine('auto')}
+            className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold ${
+              engineChoice === 'auto'
+                ? 'border-[#1A365D] bg-[#1A365D] text-white'
+                : 'border-slate-300 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+            }`}
+          >
+            Automático
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          {REGISTERED_AI_ENGINES.map((def) => {
+            const diskInfo = inferenceStatus?.engines.find((e) => e.id === def.id);
+            const isSelected = engineChoice === def.id;
+            const badgeStyle =
+              def.category === 'realistic'
+                ? 'border-sky-200 bg-sky-50 text-sky-900 dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-200'
+                : def.category === '3d'
+                  ? 'border-violet-200 bg-violet-50 text-violet-900 dark:border-violet-800 dark:bg-violet-950/50 dark:text-violet-200'
+                  : 'border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200';
+            const canDownloadDedicated =
+              def.id !== 'lama_inpaint' &&
+              def.id !== 'lcm_tiny_sd' &&
+              diskInfo &&
+              !diskInfo.dedicatedWeightsReady;
+
+            return (
+              <div
+                key={def.id}
+                role="button"
+                tabIndex={0}
+                onClick={() => handleSelectEngine(def.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    handleSelectEngine(def.id);
+                  }
+                }}
+                className={`cursor-pointer rounded-xl border p-2.5 text-left transition ${
+                  isSelected
+                    ? 'border-[#1A365D] bg-[#D9E6F5]/45 ring-1 ring-[#1A365D] dark:border-sky-400 dark:bg-sky-950/40 dark:ring-sky-400'
+                    : 'border-slate-200 bg-slate-50/70 hover:border-slate-400 dark:border-slate-700 dark:bg-slate-950/50 dark:hover:border-slate-500'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                      {def.name}
+                    </p>
+                    <span
+                      className={`mt-1 inline-block rounded border px-1.5 py-0.5 text-[10px] font-semibold ${badgeStyle}`}
+                    >
+                      {def.definition}
+                    </span>
+                  </div>
+                  <span className="shrink-0 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[9px] font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                    {diskInfo?.executionModeLabel ?? 'CPU Pronto'}
+                  </span>
+                </div>
+
+                <p className="mt-1.5 text-[11px] leading-snug text-slate-600 dark:text-slate-300">
+                  {def.shortDescription}
+                </p>
+
+                <div className="mt-2 flex items-center justify-between gap-2 text-[10px] text-slate-500 dark:text-slate-400">
+                  <span>{def.sourceRepo}</span>
+                  {canDownloadDedicated && (
+                    <button
+                      type="button"
+                      disabled={downloadingEngineId !== null}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleDownloadDedicatedWeights(def.id);
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-[#1A365D]/40 bg-white px-1.5 py-0.5 font-semibold text-[#1A365D] hover:bg-[#1A365D] hover:text-white disabled:opacity-50 dark:border-sky-600 dark:bg-slate-900 dark:text-sky-300"
+                    >
+                      {downloadingEngineId === def.id ? (
+                        <>
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          Baixando...
+                        </>
+                      ) : (
+                        <>
+                          <Download className="h-3 w-3" />
+                          Baixar Offline
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
       </div>
 
       <button
@@ -2020,12 +2263,15 @@ export const GenerationView: React.FC<GenerationViewProps> = ({
             <span className="text-[11px] text-slate-600 dark:text-slate-300">Motor Local ONNX:</span>
             <select
               value={engineChoice}
-              onChange={(e) => setEngineChoice(e.target.value as 'auto' | 'lama_inpaint' | 'lcm_tiny_sd')}
+              onChange={(e) => handleSelectEngine(e.target.value as InferenceEngineId)}
               className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-950"
             >
-              <option value="auto">Automático (LaMa remoção / LCM difusão)</option>
-              <option value="lama_inpaint">LaMa Inpaint (Remoção de objetos)</option>
-              <option value="lcm_tiny_sd">LCM-Tiny-SD (Difusão CLIP+UNet+VAE)</option>
+              <option value="auto">Automático (LaMa remoção / epiCRealism criação)</option>
+              {REGISTERED_AI_ENGINES.map((eng) => (
+                <option key={eng.id} value={eng.id}>
+                  {eng.name} ({eng.definition})
+                </option>
+              ))}
             </select>
           </div>
           <div className="grid grid-cols-2 gap-2">

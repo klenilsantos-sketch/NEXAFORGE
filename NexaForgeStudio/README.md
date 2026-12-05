@@ -54,13 +54,10 @@ NexaForgeStudio/
 ```
 
 ## Compilação nativa no Termux (Android ARM64)
-O projeto possui suporte completo para compilação direta em smartphone ARM64 via **Termux** sem PC, preservando o build de CI (`.github/workflows/main.yml` e `codemagic.yaml`). Consulte o guia completo em `docs/TERMUX_BUILD.md`:
+O projeto possui suporte completo para compilação sequencial direta em smartphone ARM64 via **Termux** sem PC (após baixar e extrair o ZIP do GitHub em `$HOME`), preservando o build de CI (`.github/workflows/main.yml`). Consulte o guia completo em `docs/TERMUX_BUILD.md`:
 
 ```bash
-bash scripts/termux_setup_env.sh
-./scripts/fetch_native_deps.sh
-./scripts/termux_build_native.sh --skip-fetch
-./scripts/termux_build_apk.sh --debug
+bash termux_build.sh
 ```
 
 ## Referências obrigatórias

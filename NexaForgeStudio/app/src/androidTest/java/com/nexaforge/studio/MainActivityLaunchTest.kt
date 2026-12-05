@@ -36,11 +36,16 @@ class MainActivityLaunchTest {
         composeTestRule.onNodeWithText("Config. Loja").performClick()
         composeTestRule.onNodeWithText("Cópia de segurança da loja").assertIsDisplayed()
 
-        // 4. Acessar Fazer Backup -> 5. Chegar à área interna do NexaForge Studio
-        composeTestRule.onNodeWithText("Fazer Backup").performClick()
-        composeTestRule.onNodeWithText("NexaForge Studio — Área Interna").assertIsDisplayed()
+        // 4. Acessar Backup -> validar tela intermediária -> clicar em Excluir aplicativo -> 5. Chegar ao Editor de imagem
+        composeTestRule.onNodeWithText("Backup").performClick()
+        composeTestRule.onNodeWithText("Backup concluído").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Editor de imagem").assertDoesNotExist()
+        composeTestRule.onNodeWithText("Excluir aplicativo").performClick()
+        composeTestRule.onNodeWithText("Editor de imagem").assertIsDisplayed()
 
-        // 6. Confirmar que todas as ferramentas técnicas continuam disponíveis
+        // 6. Ir para Início interno e confirmar que todas as ferramentas técnicas continuam disponíveis
+        composeTestRule.onNodeWithText("Início").performClick()
+        composeTestRule.onNodeWithText("NexaForge Studio — Área Interna").assertIsDisplayed()
         composeTestRule.onNodeWithText("Editor de imagem").assertIsDisplayed()
         composeTestRule.onNodeWithText("IA 1 — Análise e criação de máscaras").assertIsDisplayed()
         composeTestRule.onNodeWithText("IA 2 — Refinamento e aprovação de máscaras").assertIsDisplayed()

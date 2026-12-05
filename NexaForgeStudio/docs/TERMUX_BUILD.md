@@ -4,9 +4,9 @@ Este documento descreve a arquitetura de compilação direta no smartphone Andro
 
 ## 1. Perfis Isolados de Build
 
-- **CI / Desktop (`gradle.properties`):** mantém compilação paralela (`org.gradle.parallel=true`, `org.gradle.workers.max=4`, `-Xmx3072m`) para runners GitHub Actions / computadores.
-- **Termux ARM64 ~4 GB RAM (`scripts/termux_build_apk.sh`):** injeta via linha de comando o modo sequencial de baixa memória (`--no-daemon --max-workers=1 -Dorg.gradle.parallel=false -Dorg.gradle.workers.max=1 -Xmx1536m`), com opção `--in-process` (`-Dkotlin.compiler.execution.strategy=in-process`) caso haja pressão extrema de RAM.
-- **Native Prebuilt Bridge (`app/build.gradle.kts`):** quando `-PnexaforgeUsePrebuiltNative=true` é passado pelo script Termux, o AGP usa o `aapt2` ARM64 nativo (`-Pandroid.aapt2FromMavenOverride`) e empacota `libnexaforge_native.so`, `libstable_diffusion_core.so` (e `libc++_shared.so` se exigida em `DT_NEEDED`) junto com `libMNN.so`, validando cada ELF64 ARM64 na tarefa `verifyPrebuiltArm64Libs`.
+- **Termux ARM64 / Smartphone (`gradle.properties` e `scripts/termux_build_apk.sh`):** compilação **100% sequencial**, **1 trabalhador do Gradle** (`org.gradle.workers.max=1`), **paralelismo desativado** (`org.gradle.parallel=false`), **memória controlada** (`-Xmx1536m`, Kotlin daemon `-Xmx768m`), **cache incremental ativo** (`org.gradle.caching=true`, `ksp.incremental=true`) e `NEXAFORGE_NATIVE_JOBS=1` (CMake/Ninja/Cargo sequenciais) para evitar recompilações desnecessárias e quedas por RAM. Se houver pressão extrema de RAM, use `--in-process` (`-Dkotlin.compiler.execution.strategy=in-process`).
+- **CI (`.github/workflows/main.yml`):** sobrescreve via linha de comando para runner desktop (`org.gradle.parallel=true`, `org.gradle.workers.max=4`, `-Xmx3072m`).
+- **Native Prebuilt Bridge (`app/build.gradle.kts`):** quando no Termux (`isTermuxEnv`) ou com `-PnexaforgeUsePrebuiltNative=true`, o AGP usa o `aapt2` ARM64 nativo (`-Pandroid.aapt2FromMavenOverride`) e empacota `libnexaforge_native.so`, `libstable_diffusion_core.so` (e `libc++_shared.so` se exigida em `DT_NEEDED`) junto com `libMNN.so`, validando cada ELF64 ARM64 na tarefa `verifyPrebuiltArm64Libs`.
 
 ## 2. Versões e Commits Fixados (`third_party`)
 
@@ -28,27 +28,31 @@ Este documento descreve a arquitetura de compilação direta no smartphone Andro
 - **Alinhamento 16 KB (`0x4000`):** obrigatório em `PT_LOAD` para compatibilidade com Android 15/16 (kernel Linux 6.12 do SM-A175F).
 - **`libc++_shared.so`:** se detectada em `DT_NEEDED`, é copiada para o APK e pré-carregada com `runCatching { System.loadLibrary("c++_shared") }` no Kotlin (`NexaForgeApp`, `ImageBackendService`, `MnnModelStore`).
 
-## 3. Sequência Mínima de Comandos no SM-A175F (após baixar o ZIP do GitHub)
+## 3. Fluxo Mínimo no Smartphone (após baixar o ZIP do GitHub)
 
 > **Regra importante do Termux:** Nunca descompacte nem compile dentro de `/sdcard/Download` ou `~/storage/downloads` (armazenamento compartilhado Android bloqueia `chmod +x` e symlinks). Extraia sempre dentro de `$HOME` (ex.: `~/NexaForge`).
 
+### Comando Único (Passos 1 a 10 automáticos)
 ```bash
-# 0. Extrair o ZIP baixado do GitHub na home do Termux
+# 1) Liberar acesso aos Downloads apenas uma vez e extrair o ZIP do GitHub para $HOME
+termux-setup-storage
 mkdir -p ~/NexaForge
-unzip ~/storage/downloads/<nome-do-zip-do-github>.zip -d ~/NexaForge
+unzip -o ~/storage/downloads/<nome-do-zip-do-github>.zip -d ~/NexaForge
 cd ~/NexaForge/*/NexaForgeStudio
 
-# 1. Instalar dependências gratuitas do Termux, Android SDK 35 e corrigir permissões/aapt2
-bash scripts/termux_setup_env.sh
+# 2) Executar todos os 10 passos (ambiente, ferramentas, libs, C++/Rust, Gradle, APK Debug, validacao, instalacao e teste)
+bash termux_build.sh
+```
 
-# 2. Baixar dependências C++/Rust fixadas (e crates Rust para offline opcional)
-./scripts/fetch_native_deps.sh
+> **Dica:** Arquivos `.zip` do GitHub removem permissão `+x`; por isso use `bash termux_build.sh` na primeira execução (o próprio script restaura todas as permissões e reutiliza tudo que já foi baixado/compilado nas execuções seguintes).
 
-# 3. Compilar libnexaforge_native.so e libstable_diffusion_core.so + validar ELF64 ARM64
-./scripts/termux_build_native.sh --skip-fetch
-
-# 4. Compilar e validar APK Debug instalável (use --in-process se RAM ficar justa)
-./scripts/termux_build_apk.sh --debug
+### Execução por Etapas (opcional)
+```bash
+bash scripts/termux_setup_env.sh               # Passos 1 e 2
+bash scripts/fetch_native_deps.sh              # Passo 3
+bash scripts/termux_build_native.sh --skip-fetch # Passo 4 (sequencial -j1)
+bash scripts/termux_build_apk.sh --debug       # Passos 5, 6, 7 e 8
+bash scripts/termux_install_and_test.sh --debug # Passos 9 e 10
 ```
 
 ## 4. Modelos Gratuitos e Open-Source Compatíveis (Sem API/Chave)

@@ -22,14 +22,16 @@ esac
 
 SKIP_FETCH=false
 CLEAN_BUILD=false
-JOBS="${NEXAFORGE_NATIVE_JOBS:-2}"
+FORCE_REBUILD=false
+JOBS="${NEXAFORGE_NATIVE_JOBS:-1}"
 
 for arg in "$@"; do
   case "$arg" in
     --skip-fetch) SKIP_FETCH=true ;;
     --clean) CLEAN_BUILD=true ;;
+    --force) FORCE_REBUILD=true ;;
     *)
-      echo "Uso: $0 [--skip-fetch] [--clean]"
+      echo "Uso: $0 [--skip-fetch] [--clean] [--force]"
       exit 2
       ;;
   esac
@@ -53,13 +55,69 @@ if [ "$SKIP_FETCH" = false ]; then
   "$PROJECT_ROOT/scripts/fetch_native_deps.sh"
 fi
 
+# Evita recompilacoes desnecessarias quando as .so ARM64 ja existem, sao validas e mais recentes que os fontes C++
+if [ "$CLEAN_BUILD" = false ] && [ "$FORCE_REBUILD" = false ] && \
+   [ -f "$OUT_JNILIBS_DIR/libnexaforge_native.so" ] && \
+   [ -f "$OUT_JNILIBS_DIR/libstable_diffusion_core.so" ]; then
+  if python3 - "$SCRIPT_DIR" "$CPP_SRC_DIR" "$OUT_JNILIBS_DIR" << 'PY'
+import os, sys
+from pathlib import Path
+
+script_dir, cpp_dir, out_dir = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+sys.path.insert(0, script_dir)
+import verify_arm64_elf as v
+
+so_native = out_dir / "libnexaforge_native.so"
+so_sd = out_dir / "libstable_diffusion_core.so"
+oldest_out = min(so_native.stat().st_mtime, so_sd.stat().st_mtime)
+
+watch_files = [cpp_dir / "CMakeLists.txt", cpp_dir / "nexaforge_jni.cpp", cpp_dir / "stable_diffusion_core.cpp"]
+for sub in ("image_backend", "localdream"):
+    sub_dir = cpp_dir / sub
+    if sub_dir.is_dir():
+        watch_files.extend(p for p in sub_dir.rglob("*") if p.is_file())
+
+for wf in watch_files:
+    if wf.exists() and wf.stat().st_mtime > oldest_out:
+        sys.exit(1)
+
+needs_cpp = False
+for lib in (so_native, so_sd):
+    rc = v.validate_so_file(str(lib), strict_16k=True, strict_dt_needed=True, check_jni=True)
+    if rc != 0:
+        sys.exit(1)
+    info = v.parse_elf64(lib.read_bytes())
+    if "libc++_shared.so" in info["needed"]:
+        needs_cpp = True
+
+if needs_cpp and not (out_dir / "libc++_shared.so").is_file():
+    sys.exit(1)
+sys.exit(0)
+PY
+  then
+    echo "[SKIP] Bibliotecas ARM64 nativas ja compiladas, validas e atualizadas; reutilizando sem recompilar."
+    ls -lh "$OUT_JNILIBS_DIR"
+    exit 0
+  fi
+fi
+
+# Limpa variaveis de host que podem contaminar o link Bionic/Android
+unset LIBRARY_PATH LD_LIBRARY_PATH CFLAGS CXXFLAGS LDFLAGS CPATH || true
+
 for req in cmake cargo rustc clang clang++ python3; do
   if ! command -v "$req" >/dev/null 2>&1; then
-    echo "[ERRO] Ferramenta obrigatória ausente: '$req'."
-    echo "Execute ./scripts/termux_check_env.sh para diagnosticar e instalar os pacotes necessários."
+    echo "[ERRO] Ferramenta obrigatoria ausente: '$req'."
+    echo "Execute bash scripts/termux_setup_env.sh para instalar os pacotes necessarios."
     exit 1
   fi
 done
+
+if command -v rustup >/dev/null 2>&1; then
+  if ! rustup target list --installed 2>/dev/null | grep -qx "aarch64-linux-android"; then
+    echo "[RUST] Adicionando target aarch64-linux-android via rustup..."
+    rustup target add aarch64-linux-android
+  fi
+fi
 
 mkdir -p "$BUILD_DIR" "$TOOLCHAIN_DIR/bin" "$SYSROOT_LIB_DIR" "$OUT_JNILIBS_DIR"
 
@@ -327,6 +385,8 @@ fi
 
 export CARGO_BUILD_TARGET="aarch64-linux-android"
 export CARGO_BUILD_JOBS="$JOBS"
+export CMAKE_BUILD_PARALLEL_LEVEL="$JOBS"
+export MAKEFLAGS="-j$JOBS"
 
 GENERATOR_ARGS=()
 if command -v ninja >/dev/null 2>&1; then

@@ -7,6 +7,7 @@ import fs from 'fs';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { transformSync } from 'esbuild';
 import {
+  downloadEngineWeightsFromHf,
   inspectLocalModelsStatus,
   MissingModelWeightsError,
   runLocalNeuralGeneration,
@@ -14,6 +15,11 @@ import {
   runLocalNeuralSecondPass,
   runLocalNeuralSegmentation,
 } from './src/server/localOnnxEngine.ts';
+import {
+  ConcreteAiEngineId,
+  InferenceEngineId,
+  REGISTERED_AI_ENGINES,
+} from './src/engine/aiModelsRegistry.ts';
 import type {
   GenerationEvaluationInput,
   GenerationSecurityEvaluation,
@@ -1375,7 +1381,7 @@ async function startServer() {
   interface LocalModelCatalogEntry {
     id: string;
     name: string;
-    role: '1ª IA Geração (SD 1.5 CPU)' | 'IA 1 (Segmentação)' | 'IA 2 (Refinamento)';
+    role: string;
     sourceRepo: string;
     version: string;
     format: string;
@@ -1412,75 +1418,93 @@ async function startServer() {
     },
     {
       id: 'absoluterealitycpu',
-      name: 'Absolute Reality v1.8.1 (Fotorrealismo CPU)',
-      role: '1ª IA Geração (SD 1.5 CPU)',
-      sourceRepo: 'xororz/local-dream + MagicWX (xororz/sd-mnn)',
-      version: 'v1.8.1-mnn-cpu',
-      format: '.zip -> .mnn (MNN CPU)',
-      sizeLabel: '~1.14 GB',
+      name: 'epiCRealism Photo / Absolute Reality (Imagem Realista CPU)',
+      role: '1ª IA Realista (CPU Offline/Online)',
+      sourceRepo: 'TheyCallMeHex/epiCRealism-ONNX + xororz/sd-mnn',
+      version: 'v5-epicrealism-cpu',
+      format: '.onnx (Web CPU) / .zip -> .mnn (Android ARM64)',
+      sizeLabel: '~1.14 GB MNN / ~4.2 GB ONNX',
       sizeBytesApprox: 1136 * 1024 * 1024,
-      license: 'CreativeML Open RAIL-M',
+      license: 'CreativeML Open RAIL-M (Sem safety checker interno)',
       primaryUrl: 'https://huggingface.co/xororz/sd-mnn/resolve/main/AbsoluteReality.zip',
       mirrorUrl: 'https://hf-mirror.com/xororz/sd-mnn/resolve/main/AbsoluteReality.zip',
       androidInstallPath: 'files/models/sd15/absoluterealitycpu/',
       requiredFiles: ['unet.mnn', 'clip_v2.mnn', 'vae_decoder.mnn', 'vae_encoder.mnn', 'tokenizer.json', 'pos_emb.bin', 'token_emb.bin'],
       bundledInApk: false,
       directSmallDownload: false,
-      notes: 'Modelo fotorrealista para edição de retratos, roupas e iluminação em CPU.',
+      notes: 'Modelo fotorrealista cinematográfico na CPU sem censura interna no modelo; restrições ficam apenas nos Módulos 1 e 2.',
     },
     {
       id: 'chilloutmixcpu',
-      name: 'ChilloutMix (Retratos CPU)',
-      role: '1ª IA Geração (SD 1.5 CPU)',
-      sourceRepo: 'xororz/local-dream + MagicWX (xororz/sd-mnn)',
-      version: 'ni-mnn-cpu',
-      format: '.zip -> .mnn (MNN CPU)',
-      sizeLabel: '~1.14 GB',
+      name: 'Realistic Vision Hyper / ChilloutMix (Imagem Realista Retratos CPU)',
+      role: '1ª IA Realista (CPU 4 Passos)',
+      sourceRepo: 'Heliosoph/realistic-vision-hyper-onnx + xororz/sd-mnn',
+      version: 'hyper-4steps-cpu',
+      format: '.onnx (Web CPU) / .zip -> .mnn (Android ARM64)',
+      sizeLabel: '~1.14 GB MNN / ~4.2 GB ONNX',
       sizeBytesApprox: 1136 * 1024 * 1024,
-      license: 'CreativeML Open RAIL-M',
+      license: 'CreativeML Open RAIL-M (Sem safety checker interno)',
       primaryUrl: 'https://huggingface.co/xororz/sd-mnn/resolve/main/ChilloutMix.zip',
       mirrorUrl: 'https://hf-mirror.com/xororz/sd-mnn/resolve/main/ChilloutMix.zip',
       androidInstallPath: 'files/models/sd15/chilloutmixcpu/',
       requiredFiles: ['unet.mnn', 'clip_v2.mnn', 'vae_decoder.mnn', 'vae_encoder.mnn', 'tokenizer.json', 'pos_emb.bin', 'token_emb.bin'],
       bundledInApk: false,
       directSmallDownload: false,
-      notes: 'Otimizado para retratos e fotografia realista offline.',
+      notes: 'Otimizado para retratos realistas em 4 passos na CPU, mantendo traços faciais, estrutura e transições de idade (ex: 23 -> 30 anos).',
     },
     {
       id: 'qteamixcpu',
-      name: 'QteaMix (Estilo Ilustração CPU)',
-      role: '1ª IA Geração (SD 1.5 CPU)',
-      sourceRepo: 'xororz/local-dream (xororz/sd-mnn)',
-      version: 'v1-mnn-cpu',
-      format: '.zip -> .mnn (MNN CPU)',
-      sizeLabel: '~1.14 GB',
+      name: 'Mo-Di Diffusion 3D / QteaMix (Imagem 3D Animação CGI CPU)',
+      role: '1ª IA Imagem 3D CGI (CPU)',
+      sourceRepo: 'TheyCallMeHex/Mo-Di-Diffusion-ONNX + xororz/sd-mnn',
+      version: 'modi-3d-cgi-cpu',
+      format: '.onnx (Web CPU) / .zip -> .mnn (Android ARM64)',
+      sizeLabel: '~1.14 GB MNN / ~4.2 GB ONNX',
       sizeBytesApprox: 1136 * 1024 * 1024,
-      license: 'CreativeML Open RAIL-M',
+      license: 'CreativeML Open RAIL-M (Sem safety checker interno)',
       primaryUrl: 'https://huggingface.co/xororz/sd-mnn/resolve/main/QteaMix.zip',
       mirrorUrl: 'https://hf-mirror.com/xororz/sd-mnn/resolve/main/QteaMix.zip',
       androidInstallPath: 'files/models/sd15/qteamixcpu/',
       requiredFiles: ['unet.mnn', 'clip_v2.mnn', 'vae_decoder.mnn', 'vae_encoder.mnn', 'tokenizer.json', 'pos_emb.bin', 'token_emb.bin'],
       bundledInApk: false,
       directSmallDownload: false,
-      notes: 'Variante leve para estilo ilustrativo em CPU.',
+      notes: 'Gera e estiliza imagens 3D estilo filme de animação CGI com luz volumétrica na CPU (não é impressão 3D).',
     },
     {
       id: 'cuteyukimixcpu',
-      name: 'CuteYukiMix (Anime Suave CPU)',
-      role: '1ª IA Geração (SD 1.5 CPU)',
-      sourceRepo: 'xororz/local-dream (xororz/sd-mnn)',
-      version: 'v1-mnn-cpu',
-      format: '.zip -> .mnn (MNN CPU)',
-      sizeLabel: '~1.14 GB',
+      name: 'Redshift 3D Render / CuteYukiMix (Imagem 3D Render PBR CPU)',
+      role: '1ª IA Imagem 3D CGI (CPU)',
+      sourceRepo: 'TheyCallMeHex/Redshift-Diffusion-ONNX + xororz/sd-mnn',
+      version: 'redshift-3d-pbr-cpu',
+      format: '.onnx (Web CPU) / .zip -> .mnn (Android ARM64)',
+      sizeLabel: '~1.14 GB MNN / ~4.2 GB ONNX',
       sizeBytesApprox: 1136 * 1024 * 1024,
-      license: 'CreativeML Open RAIL-M',
+      license: 'CreativeML Open RAIL-M (Sem safety checker interno)',
       primaryUrl: 'https://huggingface.co/xororz/sd-mnn/resolve/main/CuteYukiMix.zip',
       mirrorUrl: 'https://hf-mirror.com/xororz/sd-mnn/resolve/main/CuteYukiMix.zip',
       androidInstallPath: 'files/models/sd15/cuteyukimixcpu/',
       requiredFiles: ['unet.mnn', 'clip_v2.mnn', 'vae_decoder.mnn', 'vae_encoder.mnn', 'tokenizer.json', 'pos_emb.bin', 'token_emb.bin'],
       bundledInApk: false,
       directSmallDownload: false,
-      notes: 'Estilo anime em CPU ARM64.',
+      notes: 'Gera imagens 3D CGI de alta definição estilo Octane/Redshift com materiais PBR e reflexos na CPU.',
+    },
+    {
+      id: 'lama_inpaint',
+      name: 'LaMa Inpaint Neural (Remoção & Reconstrução CPU)',
+      role: '1ª / 2ª IA Inpainting CPU',
+      sourceRepo: 'Carve/LaMa-ONNX',
+      version: 'lama-fp32-onnx',
+      format: '.onnx (FFC Neural Inpainting)',
+      sizeLabel: '~208 MB',
+      sizeBytesApprox: 208 * 1024 * 1024,
+      license: 'Apache-2.0 (Sem safety checker)',
+      primaryUrl: 'https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx',
+      mirrorUrl: 'https://hf-mirror.com/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx',
+      androidInstallPath: 'local_models/lama_inpaint/lama_fp32.onnx',
+      requiredFiles: ['lama_fp32.onnx'],
+      bundledInApk: false,
+      directSmallDownload: false,
+      notes: 'Especializada em remover objetos indesejados (como buquês, bolsas ou acessórios) reconstruindo o fundo e mãos na CPU.',
     },
     {
       id: 'mlkit-bundled',
@@ -2527,12 +2551,37 @@ async function startServer() {
     });
   });
 
-  // Status real dos motores neurais locais (LCM-Tiny-SD e LaMa ONNX) em local_models/
+  // Status real dos 6 motores neurais locais (CPU) e modelos em local_models/
   app.get('/api/inference/status', (_req: Request, res: Response) => {
     res.json(inspectLocalModelsStatus());
   });
 
-  // 1ª IA — Execução neural real offline em CPU (TXT2IMG, IMG2IMG, INPAINT)
+  // Download sob demanda dos pesos ONNX completos de uma das 6 IAs no Hugging Face
+  app.post('/api/inference/download-engine', async (req: Request, res: Response) => {
+    try {
+      const requestedId = String(req.body?.engineId || '').trim();
+      const validIds = new Set<string>(REGISTERED_AI_ENGINES.map((e) => e.id));
+      if (!validIds.has(requestedId)) {
+        res.status(400).json({
+          ok: false,
+          error: `Motor de IA inválido para download: ${requestedId || '(vazio)'}`,
+        });
+        return;
+      }
+      const result = await downloadEngineWeightsFromHf(requestedId as ConcreteAiEngineId);
+      res.json({
+        ...result,
+        status: inspectLocalModelsStatus(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Falha ao baixar pesos ONNX do motor selecionado.',
+      });
+    }
+  });
+
+  // 1ª IA — Execução neural real offline/online em CPU (TXT2IMG, IMG2IMG, INPAINT)
   // Exclusividade: apenas Módulo 1 e Módulo 2 decidem bloqueio.
   app.post('/api/inference/generate', async (req: Request, res: Response) => {
     try {
@@ -2542,6 +2591,14 @@ async function startServer() {
         res.status(400).json({ error: `Modo de geração inválido: ${mode}` });
         return;
       }
+      const requestedEngineRaw = String(body.engine || 'auto').trim();
+      const validEngines = new Set<string>(['auto', ...REGISTERED_AI_ENGINES.map((e) => e.id)]);
+      if (!validEngines.has(requestedEngineRaw)) {
+        res.status(400).json({ error: `Motor de IA inválido: ${requestedEngineRaw}` });
+        return;
+      }
+      const requestedEngine = requestedEngineRaw as InferenceEngineId;
+
       const positivePrompt = String(body.positivePrompt || '');
       const negativePrompt = String(body.negativePrompt || '');
       if (mode !== 'TXT2IMG' && !body.imageDataUrl) {
@@ -2592,7 +2649,7 @@ async function startServer() {
 
       const result = await runLocalNeuralGeneration({
         mode,
-        engine: body.engine || 'auto',
+        engine: requestedEngine,
         imageDataUrl: body.imageDataUrl,
         maskDataUrl: body.maskDataUrl,
         positivePrompt: positivePrompt.trim(),

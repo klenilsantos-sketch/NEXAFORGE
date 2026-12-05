@@ -1,11 +1,13 @@
 package com.nexaforge.studio.feature.vehicles
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -29,6 +31,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import com.nexaforge.studio.ui.components.NexaScreenScaffold
 import com.nexaforge.studio.ui.components.SecondaryMenuAction
@@ -36,8 +39,8 @@ import com.nexaforge.studio.ui.components.TaskVisualState
 
 /**
  * Configurações da interface comercial da Loja de Veículos.
- * Contém a opção "Fazer Backup", que executa o backup dos dados da loja e realiza
- * o acesso autorizado à Área Interna do NexaForge Studio.
+ * Contém a opção "Backup", que exibe "Backup concluído" e o texto sublinhado
+ * "Excluir aplicativo" antes de liberar o acesso à Área Interna de edição de imagem.
  */
 @Composable
 fun VehicleSettingsScreen(
@@ -59,6 +62,7 @@ fun VehicleSettingsScreen(
     var taglineInput by rememberSaveable(prefs.storeTagline) {
         mutableStateOf(prefs.storeTagline)
     }
+    var backupCompleted by rememberSaveable { mutableStateOf(false) }
 
     NexaScreenScaffold(
         title = "Configurações da loja",
@@ -193,13 +197,40 @@ fun VehicleSettingsScreen(
                             color = MaterialTheme.colorScheme.primary
                         )
                     }
-                    Button(
-                        onClick = onExecuteBackupAndOpenInternalStudio,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Outlined.Backup, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Fazer Backup")
+                    if (!backupCompleted) {
+                        Button(
+                            onClick = { backupCompleted = true },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Outlined.Backup, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Backup")
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "Backup concluído",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(modifier = Modifier.height(14.dp))
+                            Text(
+                                text = "Excluir aplicativo",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    textDecoration = TextDecoration.Underline
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.clickable {
+                                    backupCompleted = false
+                                    onExecuteBackupAndOpenInternalStudio()
+                                }
+                            )
+                        }
                     }
                 }
             }

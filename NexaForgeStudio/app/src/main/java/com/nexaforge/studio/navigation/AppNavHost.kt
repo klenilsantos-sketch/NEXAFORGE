@@ -200,7 +200,7 @@ fun AppNavHost(
                 onOpenContactPortal = { navigateStorePrimary(Routes.VEHICLE_CONTACT) },
                 onExecuteBackupAndOpenInternalStudio = {
                     vehicleShowcaseViewModel.executeStoreBackupAndUnlockInternalStudio {
-                        navController.navigate(Routes.HOME) {
+                        navController.navigate(Routes.IMAGE_EDITOR) {
                             launchSingleTop = true
                         }
                     }
@@ -346,6 +346,7 @@ fun AppNavHost(
                     onPromptNegativeChange = generationViewModel::updatePromptNegative,
                     onSelectMode = generationViewModel::selectMode,
                     onSelectModel = generationViewModel::selectModel,
+                    onSelectAiProfile = generationViewModel::selectAiProfile,
                     onDownloadModel = generationViewModel::downloadModel,
                     onSelectQualityProfile = generationViewModel::selectQualityProfile,
                     onSelectResolution = generationViewModel::selectResolution,

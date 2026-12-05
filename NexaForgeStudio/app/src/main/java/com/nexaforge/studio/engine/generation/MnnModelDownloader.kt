@@ -29,7 +29,10 @@ data class DownloadableModelSpec(
     val primaryUrl: String,
     val mirrorUrl: String,
     val isArchiveZip: Boolean,
-    val targetSubdir: String
+    val targetSubdir: String,
+    val aiCategoryDefinition: String = "Difusão Base CPU",
+    val shortDescription: String = "",
+    val hasBuiltInSafetyChecker: Boolean = false
 )
 
 data class ModelDownloadProgress(
@@ -74,64 +77,88 @@ class MnnModelDownloader(
 
         val OFFICIAL_FREE_CATALOG: List<DownloadableModelSpec> = listOf(
             DownloadableModelSpec(
-                id = "anythingv5cpu",
-                displayName = "Anything V5.0 (SD 1.5 CPU MNN)",
-                version = "v5.0-mnn-cpu",
-                format = ".zip (unet.mnn, clip_v2.mnn, vae_decoder.mnn, vae_encoder.mnn, tokenizer.json)",
-                approximateSizeMb = 1136L,
-                license = "CreativeML Open RAIL-M",
-                primaryUrl = "https://huggingface.co/xororz/sd-mnn/resolve/main/AnythingV5.zip",
-                mirrorUrl = "https://hf-mirror.com/xororz/sd-mnn/resolve/main/AnythingV5.zip",
-                isArchiveZip = true,
-                targetSubdir = "sd15/anythingv5cpu"
-            ),
-            DownloadableModelSpec(
                 id = "absoluterealitycpu",
-                displayName = "Absolute Reality v1.8.1 (CPU MNN)",
+                displayName = "epiCRealism Photo / Absolute Reality (CPU MNN)",
                 version = "v1.8.1-mnn-cpu",
                 format = ".zip (unet.mnn, clip_v2.mnn, vae_decoder.mnn, vae_encoder.mnn, tokenizer.json)",
                 approximateSizeMb = 1136L,
-                license = "CreativeML Open RAIL-M",
+                license = "CreativeML Open RAIL-M (Sem safety checker)",
                 primaryUrl = "https://huggingface.co/xororz/sd-mnn/resolve/main/AbsoluteReality.zip",
                 mirrorUrl = "https://hf-mirror.com/xororz/sd-mnn/resolve/main/AbsoluteReality.zip",
                 isArchiveZip = true,
-                targetSubdir = "sd15/absoluterealitycpu"
+                targetSubdir = "sd15/absoluterealitycpu",
+                aiCategoryDefinition = "Imagem Realista",
+                shortDescription = "Geração e edição fotorrealista cinematográfica em CPU ARM64."
             ),
             DownloadableModelSpec(
                 id = "chilloutmixcpu",
-                displayName = "ChilloutMix (Retratos CPU MNN)",
+                displayName = "Realistic Vision Hyper / ChilloutMix (Retratos CPU MNN)",
                 version = "v1-mnn-cpu",
                 format = ".zip (unet.mnn, clip_v2.mnn, vae_decoder.mnn, vae_encoder.mnn, tokenizer.json)",
                 approximateSizeMb = 1136L,
-                license = "CreativeML Open RAIL-M",
+                license = "CreativeML Open RAIL-M (Sem safety checker)",
                 primaryUrl = "https://huggingface.co/xororz/sd-mnn/resolve/main/ChilloutMix.zip",
                 mirrorUrl = "https://hf-mirror.com/xororz/sd-mnn/resolve/main/ChilloutMix.zip",
                 isArchiveZip = true,
-                targetSubdir = "sd15/chilloutmixcpu"
+                targetSubdir = "sd15/chilloutmixcpu",
+                aiCategoryDefinition = "Imagem Realista",
+                shortDescription = "Retratos humanos realistas mantendo traços faciais, estrutura e transições de idade."
             ),
             DownloadableModelSpec(
                 id = "qteamixcpu",
-                displayName = "QteaMix (CPU MNN)",
+                displayName = "Mo-Di Diffusion 3D / QteaMix (Imagem 3D Animação CGI)",
                 version = "v1-mnn-cpu",
                 format = ".zip (unet.mnn, clip_v2.mnn, vae_decoder.mnn, vae_encoder.mnn, tokenizer.json)",
                 approximateSizeMb = 1136L,
-                license = "CreativeML Open RAIL-M",
+                license = "CreativeML Open RAIL-M (Sem safety checker)",
                 primaryUrl = "https://huggingface.co/xororz/sd-mnn/resolve/main/QteaMix.zip",
                 mirrorUrl = "https://hf-mirror.com/xororz/sd-mnn/resolve/main/QteaMix.zip",
                 isArchiveZip = true,
-                targetSubdir = "sd15/qteamixcpu"
+                targetSubdir = "sd15/qteamixcpu",
+                aiCategoryDefinition = "Imagem 3D (Animação CGI)",
+                shortDescription = "Cria e transforma fotos em imagens 3D estilo filme de animação CGI na CPU."
             ),
             DownloadableModelSpec(
                 id = "cuteyukimixcpu",
-                displayName = "CuteYukiMix (CPU MNN)",
+                displayName = "Redshift 3D Render / CuteYukiMix (Imagem 3D Render PBR)",
                 version = "v1-mnn-cpu",
                 format = ".zip (unet.mnn, clip_v2.mnn, vae_decoder.mnn, vae_encoder.mnn, tokenizer.json)",
                 approximateSizeMb = 1136L,
-                license = "CreativeML Open RAIL-M",
+                license = "CreativeML Open RAIL-M (Sem safety checker)",
                 primaryUrl = "https://huggingface.co/xororz/sd-mnn/resolve/main/CuteYukiMix.zip",
                 mirrorUrl = "https://hf-mirror.com/xororz/sd-mnn/resolve/main/CuteYukiMix.zip",
                 isArchiveZip = true,
-                targetSubdir = "sd15/cuteyukimixcpu"
+                targetSubdir = "sd15/cuteyukimixcpu",
+                aiCategoryDefinition = "Imagem 3D (Render PBR)",
+                shortDescription = "Gera imagens 3D CGI estilo Octane/Redshift com materiais PBR e iluminação."
+            ),
+            DownloadableModelSpec(
+                id = "anythingv5cpu",
+                displayName = "LCM-Tiny-SD / Anything V5.0 (Base Rápida CPU MNN)",
+                version = "v5.0-mnn-cpu",
+                format = ".zip (unet.mnn, clip_v2.mnn, vae_decoder.mnn, vae_encoder.mnn, tokenizer.json)",
+                approximateSizeMb = 1136L,
+                license = "CreativeML Open RAIL-M (Sem safety checker)",
+                primaryUrl = "https://huggingface.co/xororz/sd-mnn/resolve/main/AnythingV5.zip",
+                mirrorUrl = "https://hf-mirror.com/xororz/sd-mnn/resolve/main/AnythingV5.zip",
+                isArchiveZip = true,
+                targetSubdir = "sd15/anythingv5cpu",
+                aiCategoryDefinition = "Difusão Base Rápida",
+                shortDescription = "Motor base leve em CPU ARM64 para geração rápida e variações."
+            ),
+            DownloadableModelSpec(
+                id = "lama_inpaint",
+                displayName = "LaMa Inpaint Neural (Remoção de Objetos ONNX)",
+                version = "fp32-onnx",
+                format = ".onnx",
+                approximateSizeMb = 199L,
+                license = "Apache-2.0 (Sem safety checker)",
+                primaryUrl = "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx",
+                mirrorUrl = "https://hf-mirror.com/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx",
+                isArchiveZip = false,
+                targetSubdir = "local_ai",
+                aiCategoryDefinition = "Remoção & Reconstrução",
+                shortDescription = "Remove objetos indesejados (como buquês) reconstruindo mãos e fundo."
             ),
             DownloadableModelSpec(
                 id = "selfie_multiclass_256x256",

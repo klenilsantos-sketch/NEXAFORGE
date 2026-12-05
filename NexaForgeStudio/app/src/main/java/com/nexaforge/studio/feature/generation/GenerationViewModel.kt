@@ -20,6 +20,7 @@ import com.nexaforge.studio.domain.model.PreservedVsEditedComparison
 import com.nexaforge.studio.domain.model.ProjectRecord
 import com.nexaforge.studio.domain.model.QualityProfileId
 import com.nexaforge.studio.domain.model.QualityProfilePreset
+import com.nexaforge.studio.domain.model.SelectableAiProfile
 import com.nexaforge.studio.domain.model.SelectionPackage
 import com.nexaforge.studio.domain.usecase.GenerateImageUseCase
 import com.nexaforge.studio.engine.core.MotorCentralGeracaoEdicao
@@ -83,6 +84,8 @@ data class GenerationUiState(
     val denoiseStrength: Float = 0.55f,
     val scheduler: String = "dpm",
     val selectedModelId: String = GenerationRequest.DEFAULT_SD15_MODEL_ID,
+    val availableAiProfiles: List<SelectableAiProfile> = SelectableAiProfile.REGISTERED_SIX_AIS,
+    val selectedAiProfileId: String = "epicrealism_cpu",
     val capabilities: EngineCapabilities? = null,
     val backendState: BackendRuntimeState = BackendRuntimeState.STOPPED,
     val backendMessage: String = "Backend MNN parado",
@@ -239,6 +242,41 @@ class GenerationViewModel(
             it.copy(
                 selectedModelId = modelId,
                 feedbackMessage = "Modelo selecionado: $modelId"
+            )
+        }
+    }
+
+    fun selectAiProfile(profile: SelectableAiProfile) {
+        _uiState.update { current ->
+            val installed = current.capabilities?.installedModelIds.orEmpty()
+            val limits = current.parameterLimits
+            val nextModelId = if (profile.mnnModelId in installed) {
+                profile.mnnModelId
+            } else {
+                current.selectedModelId
+            }
+            val nextSteps = if (limits != null) {
+                profile.recommendedSteps.coerceIn(limits.minSteps, limits.maxSteps)
+            } else {
+                profile.recommendedSteps
+            }
+            val nextCfg = if (limits != null) {
+                profile.recommendedCfg.coerceIn(limits.minCfg, limits.maxCfg)
+            } else {
+                profile.recommendedCfg
+            }
+            val nextSched = if (limits != null && profile.recommendedScheduler !in limits.supportedSchedulers) {
+                current.scheduler
+            } else {
+                profile.recommendedScheduler
+            }
+            current.copy(
+                selectedAiProfileId = profile.id,
+                selectedModelId = nextModelId,
+                steps = nextSteps,
+                cfg = nextCfg,
+                scheduler = nextSched,
+                feedbackMessage = "IA selecionada: ${profile.name} (${profile.definition})"
             )
         }
     }
@@ -523,15 +561,28 @@ class GenerationViewModel(
 
             val mappedResult = withContext(Dispatchers.Default) {
                 runCatching {
+                    val activeAi = snapshot.availableAiProfiles.firstOrNull {
+                        it.id == snapshot.selectedAiProfileId
+                    }
                     val weightedSummaryList = PromptWeightEditor
                         .extractWeightedSegmentsNativeAware(snapshot.promptPositive)
                         .map { "${it.text}:${PromptWeightEditor.formatWeight(it.weight)}" }
+                    val conditionedPositive = if (
+                        activeAi != null &&
+                        activeAi.styleTriggerTokens.isNotBlank() &&
+                        snapshot.promptPositive.isNotBlank() &&
+                        !snapshot.promptPositive.contains(activeAi.styleTriggerTokens.substringBefore(","), ignoreCase = true)
+                    ) {
+                        "${snapshot.promptPositive.trim()}, ${activeAi.styleTriggerTokens}"
+                    } else {
+                        snapshot.promptPositive
+                    }
                     val maxEdge = snapshot.parameterLimits?.maxWidth ?: 512
                     requestMapper.map(
                         projectId = snapshot.activeProject?.id.orEmpty(),
                         modelId = snapshot.selectedModelId,
                         mode = snapshot.selectedMode,
-                        promptPositive = snapshot.promptPositive,
+                        promptPositive = conditionedPositive,
                         promptNegative = snapshot.promptNegative,
                         weightedSegments = weightedSummaryList,
                         inputImagePath = snapshot.activeProject?.originalImagePath,

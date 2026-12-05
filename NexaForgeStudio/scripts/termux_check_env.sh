@@ -67,7 +67,7 @@ fi
 if [ -r /proc/meminfo ]; then
   MEM_TOTAL_MB="$(awk '/MemTotal/ {printf "%.0f", $2/1024}' /proc/meminfo)"
   if [ -n "$MEM_TOTAL_MB" ] && [ "$MEM_TOTAL_MB" -le 4600 ]; then
-    warn "RAM física de ~${MEM_TOTAL_MB} MB: use builds sequenciais (--max-workers=1, NEXAFORGE_NATIVE_JOBS=2 ou --in-process)."
+    warn "RAM fisica de ~${MEM_TOTAL_MB} MB: perfil sequencial ativo (--max-workers=1, NEXAFORGE_NATIVE_JOBS=1)."
   fi
 fi
 

@@ -142,10 +142,14 @@ fi
 # Remove wrappers gradle de terceiros (ex.: MNN) que não devem interferir no build principal.
 find "$TP_DIR" -name gradle-wrapper.jar -delete 2>/dev/null || true
 
-# Pré-baixa crates Rust quando cargo estiver disponível (viabiliza builds --offline depois).
+# Pre-baixa crates Rust quando cargo estiver disponivel (reutiliza cache offline ja existente).
 if command -v cargo >/dev/null 2>&1 && [ -f "$TP_DIR/tokenizers-cpp/rust/Cargo.toml" ]; then
-  echo "[RUST] Pré-carregando dependências Cargo de tokenizers-cpp..."
-  cargo fetch --manifest-path "$TP_DIR/tokenizers-cpp/rust/Cargo.toml" || true
+  if [ "$FORCE_REPIN" = false ] && cargo fetch --offline --manifest-path "$TP_DIR/tokenizers-cpp/rust/Cargo.toml" >/dev/null 2>&1; then
+    echo "[OK] Crates Rust de tokenizers-cpp ja estao em cache offline; reutilizando."
+  else
+    echo "[RUST] Pre-carregando dependencias Cargo de tokenizers-cpp..."
+    cargo fetch --manifest-path "$TP_DIR/tokenizers-cpp/rust/Cargo.toml" || true
+  fi
 fi
 
 echo ""

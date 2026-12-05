@@ -412,8 +412,9 @@ export default function App() {
     }
   };
 
-  // Clicar em "Fazer Backup" nas Configurações da Loja NÃO executa backup:
-  // transiciona imediatamente para a interface isolada de edição de imagem.
+  // Área de segurança do Backup nas Configurações da Loja:
+  // Primeiro clique ("Backup") exibe "Backup concluído" e o texto sublinhado "Excluir aplicativo";
+  // somente ao clicar em "Excluir aplicativo" desbloqueia e abre a área de edição de imagem.
   const handleTriggerBackupBridge = () => {
     setInternalStudioUnlocked(true);
     setShowOverflow(false);
@@ -1176,6 +1177,12 @@ export default function App() {
               extraPanelFlag={extraFlag}
               onPositivePromptChange={setPositivePrompt}
               onNegativePromptChange={setNegativePrompt}
+              onAttachImage={handleImportComplete}
+              onClearImage={() => {
+                setImportedImage(null);
+                invalidateSelectionState();
+                setNotice('Imagem removida da geração. Modo ajustado para TXT2IMG.');
+              }}
               onGenerationCompleted={handleGenerationCompleted}
               onNavigate={navigateTo}
               onActionNotice={setNotice}

@@ -995,6 +995,7 @@ export const VehicleSettingsView: React.FC<VehicleSettingsViewProps> = ({
 }) => {
   const [priceAlerts, setPriceAlerts] = useState(true);
   const [sortOrder, setSortOrder] = useState<'destaques' | 'menor_preco' | 'mais_novos'>('destaques');
+  const [backupCompleted, setBackupCompleted] = useState(false);
 
   return (
     <div className="mx-auto max-w-2xl space-y-6">
@@ -1094,14 +1095,39 @@ export const VehicleSettingsView: React.FC<VehicleSettingsViewProps> = ({
           Gerenciar cópia local das preferências e registros da loja no dispositivo.
         </p>
 
-        <button
-          type="button"
-          onClick={onTriggerBackupBridge}
-          className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-slate-900 py-3 text-sm font-semibold text-white transition hover:bg-slate-800 dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400"
-        >
-          <Save className="h-4 w-4" />
-          Fazer Backup
-        </button>
+        {!backupCompleted ? (
+          <button
+            type="button"
+            onClick={() => setBackupCompleted(true)}
+            className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-slate-900 py-3 text-sm font-semibold text-white transition hover:bg-slate-800 dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400"
+          >
+            <Save className="h-4 w-4" />
+            Backup
+          </button>
+        ) : (
+          <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-4 text-center dark:border-emerald-800/60 dark:bg-emerald-950/30">
+            <div className="flex items-center justify-center gap-2 text-sm font-semibold text-emerald-800 dark:text-emerald-200">
+              <CheckCircle2 className="h-4 w-4" />
+              <span>Backup concluído</span>
+            </div>
+            <div className="mt-3">
+              <span
+                role="button"
+                tabIndex={0}
+                onClick={onTriggerBackupBridge}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onTriggerBackupBridge();
+                  }
+                }}
+                className="cursor-pointer select-none text-xs font-medium text-slate-600 underline hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"
+              >
+                Excluir aplicativo
+              </span>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

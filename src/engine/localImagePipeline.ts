@@ -13,15 +13,33 @@ import {
   safeEvaluateMaskRestrictions,
 } from './restrictions/maskRestrictionsEngine';
 
+import {
+  AiEngineCategory,
+  ConcreteAiEngineId,
+  InferenceEngineId,
+  REGISTERED_AI_ENGINES,
+} from './aiModelsRegistry';
+
+export type { AiEngineCategory, ConcreteAiEngineId, InferenceEngineId };
+export { REGISTERED_AI_ENGINES };
+
 export interface ParsedWeightedToken {
   term: string;
   weight: number;
 }
 
 export interface LocalEngineStatusInfo {
-  id: 'lcm_tiny_sd' | 'lama_inpaint';
+  id: ConcreteAiEngineId;
   name: string;
+  definition: string;
+  category: AiEngineCategory;
+  shortDescription: string;
+  sourceRepo: string;
+  hasBuiltInSafetyChecker: false;
   available: boolean;
+  dedicatedWeightsReady: boolean;
+  executionModeLabel: string;
+  approxDownloadLabel: string;
   supportedModes: Array<'TXT2IMG' | 'IMG2IMG' | 'INPAINT'>;
   directory: string;
   requiredFiles: string[];
@@ -47,7 +65,7 @@ export interface LocalInferenceStatus {
 
 export interface LocalGenerationParams {
   mode: 'INPAINT' | 'IMG2IMG' | 'TXT2IMG';
-  engine?: 'auto' | 'lcm_tiny_sd' | 'lama_inpaint';
+  engine?: InferenceEngineId;
   sourceDataUrl?: string;
   paintedMaskDataUrl?: string | null;
   refinedMaskDataUrl?: string | null;
@@ -70,7 +88,7 @@ export interface LocalGenerationParams {
 export interface LocalGenerationOutput {
   imageDataUrl: string;
   maskPreviewDataUrl?: string;
-  engineUsed: 'lcm_tiny_sd' | 'lama_inpaint';
+  engineUsed: ConcreteAiEngineId;
   usedSeed: number;
   stepsExecuted: number;
   durationMs: number;
@@ -1266,6 +1284,36 @@ export async function fetchLocalInferenceStatus(): Promise<LocalInferenceStatus>
     throw new Error(msg);
   }
   return res.json();
+}
+
+export async function downloadInferenceEngineWeights(engineId: ConcreteAiEngineId): Promise<{
+  ok: boolean;
+  engineId: ConcreteAiEngineId;
+  directory: string;
+  downloadedFiles: string[];
+  message: string;
+  status?: LocalInferenceStatus;
+}> {
+  const res = await fetch('/api/inference/download-engine', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ engineId }),
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok || !payload?.ok) {
+    const msg =
+      payload?.error || `Falha ao baixar pesos ONNX de ${engineId} (HTTP ${res.status}).`;
+    reportWebDiagnosticError({
+      title: 'Falha ao baixar pesos da IA selecionada',
+      whereHappened:
+        'localImagePipeline.ts -> downloadInferenceEngineWeights (/api/inference/download-engine)',
+      moment: `Download de pesos ONNX para ${engineId}`,
+      whatCaused: msg,
+      triggeringCall: `downloadInferenceEngineWeights(${engineId})`,
+    });
+    throw new Error(msg);
+  }
+  return payload;
 }
 
 function resolveDimensions(

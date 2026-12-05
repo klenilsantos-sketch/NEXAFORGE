@@ -23,6 +23,103 @@ enum class GenerationWireFormat(val wireValue: String) {
     PNG("png")
 }
 
+enum class SelectableAiCategory {
+    REALISTIC,
+    THREE_D_CGI,
+    EXISTING
+}
+
+data class SelectableAiProfile(
+    val id: String,
+    val name: String,
+    val definition: String,
+    val category: SelectableAiCategory,
+    val shortDescription: String,
+    val mnnModelId: String,
+    val styleTriggerTokens: String,
+    val recommendedSteps: Int,
+    val recommendedCfg: Float,
+    val recommendedScheduler: String,
+    val hasBuiltInSafetyChecker: Boolean = false
+) {
+    companion object {
+        val REGISTERED_SIX_AIS: List<SelectableAiProfile> = listOf(
+            SelectableAiProfile(
+                id = "epicrealism_cpu",
+                name = "epiCRealism Photo",
+                definition = "Imagem Realista",
+                category = SelectableAiCategory.REALISTIC,
+                shortDescription = "Geração e edição fotorrealista cinematográfica em CPU, preservando iluminação natural e tecidos.",
+                mnnModelId = "absoluterealitycpu",
+                styleTriggerTokens = "raw photo, photorealistic, natural skin pores, studio daylight",
+                recommendedSteps = 8,
+                recommendedCfg = 6.5f,
+                recommendedScheduler = "dpm"
+            ),
+            SelectableAiProfile(
+                id = "realistic_vision_cpu",
+                name = "Realistic Vision Hyper",
+                definition = "Imagem Realista",
+                category = SelectableAiCategory.REALISTIC,
+                shortDescription = "Retratos humanos realistas em CPU mantendo traços faciais, estrutura e transições de idade.",
+                mnnModelId = "chilloutmixcpu",
+                styleTriggerTokens = "photorealistic portrait, realistic human anatomy, natural facial traits",
+                recommendedSteps = 6,
+                recommendedCfg = 2.0f,
+                recommendedScheduler = "euler"
+            ),
+            SelectableAiProfile(
+                id = "modi_3d_cpu",
+                name = "Mo-Di Diffusion 3D",
+                definition = "Imagem 3D (Animação CGI)",
+                category = SelectableAiCategory.THREE_D_CGI,
+                shortDescription = "Cria e transforma fotos em imagens 3D estilo filme de animação CGI com luz volumétrica.",
+                mnnModelId = "qteamixcpu",
+                styleTriggerTokens = "modern disney style, 3d cgi animated movie still, volumetric lighting",
+                recommendedSteps = 8,
+                recommendedCfg = 7.0f,
+                recommendedScheduler = "dpm"
+            ),
+            SelectableAiProfile(
+                id = "redshift_3d_cpu",
+                name = "Redshift 3D Render",
+                definition = "Imagem 3D (Render PBR)",
+                category = SelectableAiCategory.THREE_D_CGI,
+                shortDescription = "Produz imagens 3D CGI estilo Octane/Redshift com materiais PBR e profundidade tridimensional.",
+                mnnModelId = "cuteyukimixcpu",
+                styleTriggerTokens = "redshift style, 3d cgi render, octane render, pbr materials",
+                recommendedSteps = 8,
+                recommendedCfg = 7.0f,
+                recommendedScheduler = "dpm"
+            ),
+            SelectableAiProfile(
+                id = "lama_inpaint",
+                name = "LaMa Inpaint Neural",
+                definition = "Remoção & Reconstrução",
+                category = SelectableAiCategory.EXISTING,
+                shortDescription = "Especializada em remover objetos indesejados reconstruindo fundo, roupas e mãos.",
+                mnnModelId = "anythingv5cpu",
+                styleTriggerTokens = "",
+                recommendedSteps = 6,
+                recommendedCfg = 5.5f,
+                recommendedScheduler = "lcm"
+            ),
+            SelectableAiProfile(
+                id = "lcm_tiny_sd",
+                name = "LCM-Tiny-SD CPU",
+                definition = "Difusão Base Rápida",
+                category = SelectableAiCategory.EXISTING,
+                shortDescription = "Motor leve de difusão em CPU ideal para variações rápidas e edições com mínimo uso de RAM.",
+                mnnModelId = "anythingv5cpu",
+                styleTriggerTokens = "",
+                recommendedSteps = 6,
+                recommendedCfg = 6.5f,
+                recommendedScheduler = "lcm"
+            )
+        )
+    }
+}
+
 enum class QualityProfileId(val displayName: String) {
     LEVE_CPU("Leve CPU (256×256)"),
     EQUILIBRADO_CPU("Equilibrado CPU (384×384)"),
